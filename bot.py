@@ -28,6 +28,7 @@ Config (environment or a local .env file):
                  use /myid inside the bot to learn your id)
 """
 import copy
+import html
 import json
 import logging
 import math
@@ -650,20 +651,20 @@ ORDER_STEP_TEXTS = {
         "zh": "请从 Mini App 再发一次，或者用 /order 下单哦。",
     },
     # Mini App order confirmation pieces. The fee line is Min's
-    # exact line in Burmese (2026-11-12 09:28) — it REPLACES the old
+    # exact line in Burmese, reworded by Min 2026-11-23 — it REPLACES the old
     # "ပို့ခ စတင် 30 ဘတ်မှ ဖြစ်ပါတယ်" wording in the Mini App
     # confirmation, which used the wording Min said is not good.
     "mini_app_price_soon": {
-        "my": "ပစ္စည်း နဲ့ ပို့ခ ဈေးနှုန်းကို admin က မကြာခင် ပြန်ပို့ပေးပါမယ်။",
-        "th": "แอดมินจะส่งราคาสินค้ากับค่าส่งมาให้เร็วๆ นี้ค่ะ",
-        "en": "The admin will send you the item price and delivery fee soon.",
+        "my": "အခု ပစ္စည်းဖိုးရော ပို့ခရောကို Admin ဘက်က တွက်ချက်ပြီး စလစ်ထုတ်ပေးနေပါတယ်ရှင့်။ ခဏလေးပဲ စောင့်ပေးပါနော်။",
+        "th": "ตอนนี้แอดมินกำลังคำนวณราคาสินค้ากับค่าส่งและออกสลิปให้อยู่ค่ะ รอสักครู่นะคะ",
+        "en": "The admin is now calculating the item price and delivery fee and issuing the slip. Please wait just a moment.",
         
-        "zh": "管理员很快就会把商品价格和配送费发给您哦。",
+        "zh": "管理员正在计算商品价格和配送费并开单据，请稍等一下哦。",
     },
     "mini_app_fee": {
-        "my": "အနည်းဆုံး ပို့ဆောင်ခ 30 ဘတ်ကနေ စတင်ပို့ဆောင်ပေးပါတယ်ရှင့်။",
+        "my": "ပို့ခလေးကတော့ အနည်းဆုံး ၃၀ ဘတ် ကနေ စပါတယ်ရှင့်။",
         "th": "ค่าส่งเริ่มต้นที่ขั้นต่ำ 30 บาทค่ะ",
-        "en": "Delivery starts from a minimum fee of 30 Baht.",
+        "en": "The delivery fee starts from a minimum of 30 Baht.",
         
         "zh": "配送费从最低 30 泰铢起哦。",
     },
@@ -674,11 +675,23 @@ ORDER_STEP_TEXTS = {
         "zh": "测试订单 (TEST)——这是从示例店铺下的测试订单哦。",
     },
     "mini_app_shop": {
-        "my": "ဆိုင်: {shop}",
-        "th": "ร้าน: {shop}",
-        "en": "Shop: {shop}",
+        "my": "ဆိုင်ကတော့ {shop} ဖြစ်ပြီး၊\nပို့ပေးရမယ့် နေရာလေးက ဒီလင့်ခ်အတိုင်း မှန်မလား တစ်ချက်ကြည့်ပေးပါဦးနော် 📍",
+        "th": "ร้านคือ {shop} ค่ะ\nช่วยเช็คหน่อยนะคะว่าสถานที่จัดส่งตามลิงก์นี้ถูกต้องไหมคะ 📍",
+        "en": "The shop is {shop}.\nCould you please check whether the delivery location in this link is correct? 📍",
         
-        "zh": "店铺：{shop}",
+        "zh": "店铺是 {shop}，\n请确认一下这个链接里的配送地点对不对哦 📍",
+    },
+    "mini_app_head": {
+        "my": "မင်္ဂလာပါရှင့်၊ Order လေး ရောက်လာပါပြီနော် 😍\nOrder နံပါတ်လေးကတော့ {order_no} ပါရှင့်။",
+        "th": "สวัสดีค่ะ ออเดอร์มาถึงแล้วนะคะ 😍\nเลขออเดอร์คือ {order_no} ค่ะ",
+        "en": "Hello, your order has arrived 😍\nYour order number is {order_no}.",
+        "zh": "您好，订单已收到啦 😍\n订单号是 {order_no}。",
+    },
+    "mini_app_thanks": {
+        "my": "{business} ကို ယုံယုံကြည်ကြည်နဲ့ မှာယူပေးတဲ့အတွက် အများကြီး ကျေးဇူးတင်ပါတယ်ရှင့် 🙏",
+        "th": "ขอบคุณมากๆ ค่ะที่ไว้ใจ {business} 🙏",
+        "en": "Thank you so much for trusting {business} with your order 🙏",
+        "zh": "非常感谢您信任 {business} 并下单 🙏",
     },
 }
 
@@ -1587,11 +1600,16 @@ def maps_link(lat: float, lon: float) -> str:
     return f"https://maps.google.com/?q={lat},{lon}"
 
 
-def fmt_place(place: dict) -> str:
+def fmt_place(place: dict, html_mode=False) -> str:
     if place.get("type") == "pin":
-        return f"📍 {maps_link(place['lat'], place['lon'])}"
-    return f"🏠 {place.get('text', '')}"
-
+        url = maps_link(place['lat'], place['lon'])
+        if html_mode:
+            return "📍 " + '<a href="' + html.escape(url, quote=True) + '">' + html.escape(url) + "</a>"
+        return "📍 " + url
+    text = place.get('text', '')
+    if html_mode:
+        return "🏠 " + html.escape(str(text))
+    return "🏠 " + str(text)
 
 def db_connect():
     conn = sqlite3.connect(DB_PATH)
@@ -2439,7 +2457,7 @@ def owner_reply_for_customer(text, chat_id):
 def get_shop_owner_chat_id(shop_name):
     """Return the Telegram chat id of a shop's owner, or None.
 
-    Looks the shop up by name in shop_registrations (verified first,
+    Looks the shop up by name in shop_registrations (verified/approved first,
     then pending). Sample shops are never registered, so they return
     None and the order goes to the owner only.
     """
@@ -2452,7 +2470,7 @@ def get_shop_owner_chat_id(shop_name):
         row = conn.execute(
             "SELECT owner_chat_id FROM shop_registrations "
             "WHERE lower(shop_name)=lower(?) AND owner_chat_id IS NOT NULL "
-            "ORDER BY CASE status WHEN 'verified' THEN 0 "
+            "ORDER BY CASE status WHEN 'verified' THEN 0 WHEN 'approved' THEN 0 "
             "WHEN 'pending' THEN 1 ELSE 2 END, id DESC LIMIT 1",
             (str(shop_name).strip(),),
         ).fetchone()
@@ -2470,7 +2488,7 @@ def get_shop_video(shop_name, shop_id=None):
     """Return (video_file_id, duration, shop_name) for a shop's
     stored guide video, or None when the shop has none.
 
-    Looks the shop up by name (verified first, then pending), or
+    Looks the shop up by name (verified/approved first, then pending), or
     by numeric registration id when shop_id is one. Sample shops
     never have a video, so they return None. Only a stored file_id
     is returned — a video is never invented or fetched from a link.
@@ -2497,7 +2515,7 @@ def get_shop_video(shop_name, shop_id=None):
                 "FROM shop_registrations "
                 "WHERE lower(shop_name)=lower(?) "
                 "AND video_file_id IS NOT NULL AND video_file_id != '' "
-                "ORDER BY CASE status WHEN 'verified' THEN 0 "
+                "ORDER BY CASE status WHEN 'verified' THEN 0 WHEN 'approved' THEN 0 "
                 "WHEN 'pending' THEN 1 ELSE 2 END, id DESC LIMIT 1",
                 (str(shop_name).strip(),),
             ).fetchone()
@@ -2647,7 +2665,7 @@ def build_maps_directions_url(origin, destination, waypoints=None):
 def get_shop_location(shop_name):
     """Return (lat, lon, address) for a shop's stored pin, or None.
 
-    Looks the shop up by name in shop_registrations (verified first,
+    Looks the shop up by name in shop_registrations (verified/approved first,
     then pending), like get_shop_owner_chat_id. Sample shops return
     None — they have no real location.
     """
@@ -2658,7 +2676,7 @@ def get_shop_location(shop_name):
         row = conn.execute(
             "SELECT location_lat, location_lon, address FROM shop_registrations "
             "WHERE lower(shop_name)=lower(?) "
-            "ORDER BY CASE status WHEN 'verified' THEN 0 "
+            "ORDER BY CASE status WHEN 'verified' THEN 0 WHEN 'approved' THEN 0 "
             "WHEN 'pending' THEN 1 ELSE 2 END, id DESC LIMIT 1",
             (str(shop_name).strip(),),
         ).fetchone()
@@ -3421,32 +3439,99 @@ def cancel_order_by_no(order_no) -> bool:
         conn.close()
 
 
-def format_summary(order: dict, order_no: str = None, lang=DEFAULT_LANG) -> str:
+def _coords_of_url(url):
+    """(lat, lon) from a maps URL's q= pair, or None.
+
+    Tolerates whitespace around the comma, so "20.45, 99.88"
+    and "20.45,99.88" compare equal.
+    """
+    if not isinstance(url, str):
+        return None
+    match = re.search(r"[?&]q=(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", url)
+    if not match:
+        return None
+    try:
+        return (float(match.group(1)), float(match.group(2)))
+    except ValueError:
+        return None
+
+
+def _coords_of_place(place):
+    """(lat, lon) for a pin place dict, or None for text places. """
+    if isinstance(place, dict):
+        lat = place.get("lat", place.get("latitude"))
+        lon = place.get("lon", place.get("longitude"))
+        if lat is not None and lon is not None:
+            try:
+                return (float(lat), float(lon))
+            except (TypeError, ValueError):
+                return None
+    if isinstance(place, str):
+        return _coords_of_url(place)
+    return None
+
+
+def _same_coords(a, b):
+    """True when two (lat, lon) pairs are the same point."""
+    return (
+        a is not None
+        and b is not None
+        and abs(a[0] - b[0]) < 1e-9
+        and abs(a[1] - b[1]) < 1e-9
+    )
+
+
+def format_summary(order: dict, order_no: str = None, lang=DEFAULT_LANG, include_item_line=True, include_pickup_line=True, dedupe_location=False, html_mode=False) -> str:
     """Order summary lines. The owner/shop/rider cards call this
     with no lang, so they stay Burmese by design; the customer
     confirmation passes the customer's language (Min, 2026-11-12
-    09:55: order-flow i18n)."""
+    09:55: order-flow i18n). include_item_line=False omits the plain
+    item-text line (the shop card shows the voucher priced lines instead).
+    include_pickup_line=False omits the pickup line (the shop card: the
+    shop knows its own address). dedupe_location=True drops the
+    customer-location GPS line when its coordinates equal the dropoff
+    pin's. html_mode=True escapes interpolated content, renders map
+    links as anchors, and bolds the phone line, for parse_mode="HTML"
+    sends (the shop card only)."""
     lang = lang if lang in LANGS else DEFAULT_LANG
     labels = {k: lang_text(v, lang) for k, v in SUMMARY_LABELS.items()}
     head = f"🧾 Order {order_no}" if order_no else labels["head"]
     phone = order.get("sender_phone") or order.get("receiver_phone", "")
+    if html_mode:
+        head = html.escape(head, quote=False)
+    esc = (lambda value: html.escape(str(value), quote=False)) if html_mode else str
+    phone_text = f"{labels['phone']}: {esc(phone)}"
+    if html_mode:
+        phone_text = "<b>" + phone_text + "</b>"
     lines = [
         head,
-        f"{labels['name']}: {order.get('customer_name', '')}",
-        f"{labels['phone']}: {phone}",
-        f"{labels['pickup']}: {fmt_place(order['pickup'])}",
-        f"{labels['dropoff']}: {fmt_place(order['dropoff'])}",
+        f"{labels['name']}: {esc(order.get('customer_name', ''))}",
+        phone_text,
     ]
+    if include_pickup_line:
+        lines.append(f"{labels['pickup']}: {fmt_place(order['pickup'], html_mode=html_mode)}")
+    lines.append(f"{labels['dropoff']}: {fmt_place(order['dropoff'], html_mode=html_mode)}")
     # Customer location from the Mini App (v5, optional): the exact
     # receipt wording the app sends, so Min, the shop and the rider
     # all see the same location line. Absent for bot-chat orders.
     loc = order.get("customer_location")
     if isinstance(loc, dict):
         if loc.get("maps_url"):
-            lines.append(f"{labels['loc_gps']} {loc['maps_url']}")
+            duplicate_pin = dedupe_location and _same_coords(
+                _coords_of_place(order.get("dropoff")), _coords_of_url(loc["maps_url"])
+            )
+            if not duplicate_pin:
+                if html_mode:
+                    link = html.escape(loc["maps_url"], quote=True)
+                    lines.append(
+                        f"{labels['loc_gps']} " + '<a href="' + link + '">' + html.escape(loc["maps_url"]) + "</a>"
+                    )
+                else:
+                    lines.append(f"{labels['loc_gps']} {loc['maps_url']}")
         elif loc.get("address"):
-            lines.append(f"{labels['loc_text']} {loc['address']}")
-    lines.append(f"{labels['item']}: {order.get('item', '')}")
+            lines.append(f"{labels['loc_text']} {esc(loc['address'])}")
+    if include_item_line:
+        lines.append(f"{labels['item']}: {esc(order.get('item', ''))}")
     return "\n".join(lines)
 
 
@@ -3964,7 +4049,7 @@ def build_order_confirmation(order: dict, order_no: str, lang) -> str:
     for a sendData order (mini_app_order) and a server-route order
     (pickup job), so the customer can never tell which path delivered
     it. The fee line is Min's exact line (2026-11-12 09:28)."""
-    confirm = order_step_text("order_received_head", lang, order_no=order_no) + "\n"
+    confirm = order_step_text("mini_app_head", lang, order_no=order_no) + "\n"
     if order.get("is_test"):
         confirm += order_step_text("mini_app_test", lang) + "\n"
     if order.get("shop"):
@@ -3973,17 +4058,16 @@ def build_order_confirmation(order: dict, order_no: str, lang) -> str:
     # so the customer sees what the shop and Min will see.
     loc = order.get("customer_location")
     if isinstance(loc, dict):
-        labels = {k: lang_text(v, lang) for k, v in SUMMARY_LABELS.items()}
         if loc.get("maps_url"):
-            confirm += f"{labels['loc_gps']} {loc['maps_url']}\n"
+            confirm += f"{loc['maps_url']}\n"
         elif loc.get("address"):
-            confirm += f"{labels['loc_text']} {loc['address']}\n"
+            confirm += f"{loc['address']}\n"
     confirm += (
         order_step_text("mini_app_price_soon", lang)
         + "\n"
         + order_step_text("mini_app_fee", lang)
         + "\n"
-        + order_step_text("order_received_thanks", lang, business=BUSINESS)
+        + order_step_text("mini_app_thanks", lang, business=BUSINESS)
     )
     return confirm
 
@@ -4145,7 +4229,294 @@ async def mini_app_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
 
-async def notify_shop_of_order(context, order, order_no):
+def _shop_card_needed(order):
+    """True when the order's shop has a *separate* owner chat that still
+    needs its own order card. v19.60: this helper was called but never
+    defined, so fee_accept_job raised NameError every 15s and no
+    dashboard-accepted order ever reached its shop or got its Final
+    Order message. Routing mirrors notify_shop_of_order exactly: no
+    registered owner, a sample shop, or the owner being Min himself
+    (he already got the owner card) -> no separate shop card."""
+    if not isinstance(order, dict):
+        return False
+    shop_name = (order.get("shop") or "").strip()
+    if not shop_name:
+        return False
+    try:
+        shop_chat_id = get_shop_owner_chat_id(shop_name)
+    except Exception:
+        return False
+    if not shop_chat_id:
+        return False
+    if OWNER_CHAT_ID:
+        try:
+            if shop_chat_id == int(OWNER_CHAT_ID):
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+
+
+def _owner_fee_accept_text(who, order_no, fee, shop_notified, ownerless, shop_name):
+    """Owner message when a customer accepts the fee (v19.62).
+
+    Three cases, and only three:
+    - the shop card really went out -> 'sent to the shop';
+    - the shop is ownerless (the main shop: no registered owner, and
+      Min runs it himself) -> acceptance only, NO 'contact the shop
+      owner' line — there is nobody to contact;
+    - an owner exists but the card send failed -> 'couldn't contact
+      the owner, call the shop' (unchanged).
+    """
+    head = f"✅ {who} က အော်ဒါ {order_no} ရဲ့ ပို့ခ {fee:g} ဘတ် လက်ခံလိုက်ပါပြီ"
+    if shop_notified:
+        return head + " — ဆိုင်ကို အော်ဒါ ပို့ပေးလိုက်ပါပြီ။"
+    if ownerless:
+        return head + "။"
+    return (
+        head
+        + f" — ဒါပေမယ့် ဆိုင်ရှင် ({shop_name or '?'}) ကို "
+        + "ဆက်သွယ်မရပါ။ ဆိုင်ကို ဖုန်းဆက်ပြီး အကြောင်းကြားပေးပါ။"
+    )
+
+
+def _inline_button_style_supported():
+    """True when this python-telegram-bot accepts InlineKeyboardButton(style=...).
+
+    Bot API 9.4 button colours need python-telegram-bot >= 22.7. Older
+    versions raise TypeError at construction, which would break the
+    card send entirely -- so support is detected once at import.
+    """
+    try:
+        import inspect
+        return "style" in inspect.signature(InlineKeyboardButton.__init__).parameters
+    except Exception:
+        return False
+
+
+_INLINE_BUTTON_STYLE_OK = _inline_button_style_supported()
+
+
+def _shop_card_button(text, callback_data, style=None):
+    """Shop-card button with an optional Bot API 9.4 colour.
+
+    Falls back to a plain button when this python-telegram-bot has
+    no `style` parameter, so styling can never break a card send.
+    """
+    if style and _INLINE_BUTTON_STYLE_OK:
+        try:
+            return InlineKeyboardButton(text, callback_data=callback_data, style=style)
+        except TypeError:
+            pass
+    return InlineKeyboardButton(text, callback_data=callback_data)
+
+
+def _item_option_lines(it, html_mode=False):
+    """Usable option sub-lines for one items_json entry.
+
+    One line per option: arrow, group, colon, choice, plus a price
+    part in parentheses only when the option price is a number
+    greater than 0. The item price already includes option prices,
+    so option prices here are informational only and are never
+    added into any total. Malformed options (a non-list value,
+    non-dict entries, an empty choice) are skipped silently.
+    html_mode escapes group/choice for HTML sends.
+    """
+    opts = it.get("options") if isinstance(it, dict) else None
+    if not isinstance(opts, list):
+        return []
+    lines = []
+    for o in opts:
+        if not isinstance(o, dict):
+            continue
+        choice = str(o.get("choice") or "").strip().replace("\n", " ").replace("\r", " ")
+        if not choice:
+            continue
+        group = str(o.get("group") or "").strip().replace("\n", " ").replace("\r", " ")
+        if html_mode:
+            choice = html.escape(choice, quote=False)
+            group = html.escape(group, quote=False)
+        if group:
+            line = "\u21b3" + " " + group + ": " + choice
+        else:
+            line = "\u21b3" + " " + choice
+        price = o.get("price")
+        if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
+            line += " (+" + format(price, "g") + " " + "\u1018\u1010\u103a" + ")"
+        lines.append(line)
+    return lines
+
+
+def _shop_price_table(order, fee, html_mode=False):
+    """Table-style priced block for the SHOP card only.
+
+    Plain text, no parse mode: one row per item (name, qty, line
+    price), a separator, then the items-total row. Option sub-lines
+    follow each item row, unbolded, with option prices shown only
+    when greater than 0; option prices never enter totals.
+    The delivery-fee
+    line stays the card's own line and the grand-total row follows
+    it. The returned text begins with an empty line, the separator,
+    and an empty line, so the summary block above is visually divided
+    from the items. Prices come from the order's items_json only -- never
+    invented. Returns (table_text, grand_row); (None, None) when the
+    order carries no items_json (the caller falls back to the stored
+    item text, as v19.84 did). Totals are suppressed whenever any
+    item is priceless. html_mode=True escapes item names and bolds
+    every row (items, items-total, grand-total) for parse_mode=
+    "HTML" sends.
+    """
+    raw = order.get("items_json") if isinstance(order, dict) else None
+    items = None
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list) and parsed:
+                items = parsed
+        except ValueError:
+            items = None
+    if not items:
+        return None, None
+    rows = []
+    row_opts = {}
+    total = 0.0
+    priced_any = False
+    priceless = False
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip().replace("\n", " ").replace("\r", " ")
+        if html_mode:
+            name = html.escape(name, quote=False)
+        if not name:
+            continue
+        try:
+            qty = int(it.get("qty") or 1)
+        except (TypeError, ValueError):
+            qty = 1
+        price = it.get("price")
+        left = f"{name} × {qty}"
+        if isinstance(price, (int, float)) and not isinstance(price, bool) and price >= 0:
+            line_total = price * qty
+            rows.append((left, f"{line_total:g} ဘတ်"))
+            total += line_total
+            priced_any = True
+            _opts = _item_option_lines(it, html_mode=html_mode)
+            if _opts:
+                row_opts[len(rows) - 1] = _opts
+        else:
+            rows.append((left, "ဈေးနှုန်း ဆိုင်အတည်ပြုရန်"))
+            priceless = True
+            _opts = _item_option_lines(it, html_mode=html_mode)
+            if _opts:
+                row_opts[len(rows) - 1] = _opts
+    if not rows:
+        return "", None
+    totals = priced_any and not priceless
+    lefts = [left for left, _ in rows]
+    rights = [right for _, right in rows]
+    if totals:
+        lefts.append("ပစ္စည်းဖိုး")
+        rights.append(f"{total:g} ဘတ်")
+        if fee is not None:
+            lefts.append("စုစုပေါင်း")
+            rights.append(f"{total + fee:g} ဘတ်")
+    width = min(max(len(s) for s in lefts), 34)
+
+    def _row(left, right, bold=False):
+        dots = max(2, width - len(left) + 2)
+        row = f"{left} {'.' * dots} {right}"
+        return "<b>" + row + "</b>" if bold and html_mode else row
+
+    sep_len = max(12, min(width + 4 + max(len(r) for r in rights), 42))
+    sep = "\u2500" * sep_len
+    table_lines = ["", sep, ""]
+    for _idx, (_left, _right) in enumerate(rows):
+        table_lines.append(_row(_left, _right, bold=True))
+        table_lines.extend(row_opts.get(_idx, []))
+    grand = None
+    if totals:
+        table_lines.append(sep)
+        table_lines.append(_row("ပစ္စည်းဖိုး", f"{total:g} ဘတ်", bold=True))
+        if fee is not None:
+            grand = _row("စုစုပေါင်း", f"{total + fee:g} ဘတ်", bold=True)
+    return "\n".join(table_lines), grand
+
+
+_SHOP_HDR_PRE = '🔔 အော်ဒါ အသစ် '
+_SHOP_HDR_POST = ' — ဆိုင်အတွက်'
+_SHOP_SHOP_LBL = 'ဆိုင်: '
+_SHOP_CUST_LBL = 'မှာသူ: '
+_SHOP_FEE_PRE = 'ပို့ဆောင်ခ: '
+_SHOP_FEE_POST = ' ဘတ်'
+_SHOP_STAGE_LBL = 'အခြေအနေ: '
+_SHOP_NOTE_LBL = 'မှတ်ချက်: '
+
+
+def _shop_card_text(order, order_no, fee, stage, shop_name, html_mode=False):
+    """Assemble the shop order card text (header, summary, priced table, totals).
+
+    html_mode=True escapes interpolated content, renders map links as
+    anchors, and bolds the header, phone line, item rows and totals
+    rows, for a parse_mode="HTML" send. The plain rendering is the
+    fallback when the HTML send fails. The pickup line and the
+    trailing instruction paragraph are omitted: the shop knows its
+    own address, and the keyboard carries the actions. A blank line,
+    a divider line, and a blank line separate the summary block from
+    the items below, in both the HTML and the plain-text rendering.
+    """
+    if html_mode:
+        header = "<b>" + html.escape(
+            _SHOP_HDR_PRE + str(order_no) + _SHOP_HDR_POST, quote=False) + "</b>"
+        shop_line = _SHOP_SHOP_LBL + html.escape(shop_name, quote=False)
+        cust_line = _SHOP_CUST_LBL + html.escape(
+            str(order.get("customer_name", "")), quote=False)
+    else:
+        header = _SHOP_HDR_PRE + str(order_no) + _SHOP_HDR_POST
+        shop_line = _SHOP_SHOP_LBL + shop_name
+        cust_line = _SHOP_CUST_LBL + str(order.get("customer_name", ""))
+    card = (
+        header + "\n"
+        + shop_line + "\n"
+        + cust_line + "\n"
+        + format_summary(
+            order, order_no, include_item_line=False,
+            include_pickup_line=False, dedupe_location=True,
+            html_mode=html_mode)
+    )
+    table, grand = _shop_price_table(order, fee, html_mode=html_mode)
+    if table is None:
+        item_lines, _total, _priceless = _voucher_items(order)
+        if item_lines:
+            sep_len = max(12, min(max(len(line) for line in item_lines), 42))
+            if html_mode:
+                item_lines = [html.escape(line, quote=False) for line in item_lines]
+            card += "\n\n" + "\u2500" * sep_len + "\n\n" + "\n".join(item_lines)
+    elif table:
+        card += "\n" + table
+    if fee is not None:
+        fee_line = _SHOP_FEE_PRE + format(fee, "g") + _SHOP_FEE_POST
+        if html_mode:
+            fee_line = "<b>" + html.escape(fee_line, quote=False) + "</b>"
+        card += "\n" + fee_line
+    if grand is not None:
+        card += "\n" + grand
+    if stage:
+        stage_text = _SHOP_STAGE_LBL + str(stage)
+        if html_mode:
+            stage_text = html.escape(stage_text, quote=False)
+        card += "\n" + stage_text
+    if order.get("note"):
+        note_text = _SHOP_NOTE_LBL + str(order["note"])
+        if html_mode:
+            note_text = html.escape(note_text, quote=False)
+        card += "\n" + note_text
+    return card
+
+
+async def notify_shop_of_order(context, order, order_no, fee=None, stage=None):
     """Send a new order card to the shop as well as the owner.
 
     Looks the shop up by name in shop_registrations. A missing shop,
@@ -4153,6 +4524,12 @@ async def notify_shop_of_order(context, order, order_no):
     and NEVER raise into the customer flow — the customer already
     got their confirmation before this runs.
     Returns the shop chat id notified, or None.
+    The card shows the voucher priced item lines; totals appear only
+    when every item is priced. The pickup line and the trailing
+    instruction paragraph are omitted. The card is sent with
+    parse_mode="HTML" (bold header, phone line, item rows and totals);
+    if that send fails, the same card is resent as plain text so it
+    can never silently drop.
     """
     shop_name = (order.get("shop") or "").strip()
     shop_chat_id = get_shop_owner_chat_id(shop_name)
@@ -4164,30 +4541,28 @@ async def notify_shop_of_order(context, order, order_no):
                 return None  # owner already got the card; do not double-send
         except (TypeError, ValueError):
             pass
-    card = (
-        f"🔔 အော်ဒါ အသစ် {order_no} — ဆိုင်အတွက်\n"
-        f"ဆိုင်: {shop_name}\n"
-        f"မှာသူ: {order.get('customer_name', '')}\n"
-        + format_summary(order, order_no)
-    )
-    if order.get("note"):
-        card += f"\nမှတ်ချက်: {order['note']}"
-    card += (
-        "\n\nအော်ဒါကို လက်ခံမလား ဆုံးဖြတ်ပေးပါနော်။\n"
-        "လက်ခံရင် ပြင်ဆင်ပေးပါ၊ Safe Deli က Rider လွှတ်ပေးပါမယ်။"
-    )
     kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ လက်ခံမယ်", callback_data=f"shop_ok:{order_no}"),
-        InlineKeyboardButton("❌ လက်မခံနိုင်ဘူး", callback_data=f"shop_no:{order_no}"),
+        _shop_card_button("✅ လက်ခံမယ်", callback_data=f"shop_ok:{order_no}", style="success"),
+        _shop_card_button("❌ လက်မခံနိုင်ဘူး", callback_data=f"shop_no:{order_no}", style="danger"),
+    ], [
+        _shop_card_button("⏳ ခဏစောင့်မယ်", callback_data=f"shop_wait:{order_no}"),
     ]])
+    plain_card = _shop_card_text(order, order_no, fee, stage, shop_name)
+    html_card = _shop_card_text(
+        order, order_no, fee, stage, shop_name, html_mode=True)
     try:
         await context.bot.send_message(
-            chat_id=shop_chat_id, text=card, reply_markup=kb
+            chat_id=shop_chat_id, text=html_card, parse_mode="HTML",
+            reply_markup=kb
         )
     except Exception:
-        return None
+        try:
+            await context.bot.send_message(
+                chat_id=shop_chat_id, text=plain_card, reply_markup=kb
+            )
+        except Exception:
+            return None
     return shop_chat_id
-
 
 # --- Server-route order pickup (2026-11-12) ------------------------------
 # The Mini App posts orders to POST /api/public/orders when a Telegram
@@ -4412,6 +4787,7 @@ _API_ORDER_COLUMNS = (
     "id", "order_no", "customer_name", "customer_chat_id",
     "sender_phone", "pickup", "dropoff", "receiver_phone", "item",
     "shop", "is_test", "note", "customer_location", "idempotency_key",
+    "items_json", "telegram_username",
 )
 
 
@@ -4420,11 +4796,24 @@ def load_api_order(conn, order_id):
     works with (place dicts, customer_location dict, is_test bool).
     Returns None when the row is gone. db_connect() sets no
     row_factory, so rows are mapped with _dict_row (existing helper)."""
-    row = conn.execute(
-        "SELECT " + ",".join(_API_ORDER_COLUMNS) + " FROM orders WHERE id=?",
-        (order_id,),
-    ).fetchone()
-    data = _dict_row(row, _API_ORDER_COLUMNS)
+    try:
+        row = conn.execute(
+            "SELECT " + ",".join(_API_ORDER_COLUMNS) + " FROM orders WHERE id=?",
+            (order_id,),
+        ).fetchone()
+        data = _dict_row(row, _API_ORDER_COLUMNS)
+    except sqlite3.OperationalError:
+        # Old DB without the v19.59 columns (the API migration has not
+        # run yet): retry without them rather than dropping the order.
+        _base = [c for c in _API_ORDER_COLUMNS if c not in ("items_json", "telegram_username")]
+        row = conn.execute(
+            "SELECT " + ",".join(_base) + " FROM orders WHERE id=?",
+            (order_id,),
+        ).fetchone()
+        data = _dict_row(row, _base)
+        if data is not None:
+            data["items_json"] = None
+            data["telegram_username"] = None
     if data is None:
         return None
     customer_location = None
@@ -4449,6 +4838,8 @@ def load_api_order(conn, order_id):
         "customer_location": customer_location,
         "source": "api",
         "idempotency_key": data["idempotency_key"],
+        "items_json": data.get("items_json"),
+        "telegram_username": data.get("telegram_username") or "",
     }
 
 
@@ -4594,13 +4985,15 @@ async def _deliver_api_order(context, conn, order_id, order, order_no):
 
 STATUS_NOTIFY_TEXT = {
     # One short message per dashboard-driven status. my + en are final;
-    # th + zh are DRAFTS for Min to check.
+    # th + zh are DRAFTS for Min to check. The 'waiting' lines
+    # (2026-11-24) are DRAFTS in all 4 languages for Min's approval.
     "my": {
         "confirmed": "✅ ဆိုင်က အော်ဒါ {order_no} ကို လက်ခံလိုက်ပါပြီရှင့်။",
         "preparing": "👨‍🍳 အော်ဒါ {order_no} ကို ပြင်ဆင်နေပါပြီရှင့်။",
         "delivering": "🚚 အော်ဒါ {order_no} ကို ပို့ဆောင်နေပါပြီရှင့်။",
         "delivered": "✅ အော်ဒါ {order_no} ပို့ဆောင်ပြီးပါပြီရှင့်။ ကျေးဇူးတင်ပါတယ်ရှင့်။ 🙏",
         "cancelled": "❌ အော်ဒါ {order_no} ကို cancel လုပ်လိုက်ပါပြီရှင့်။ Admin က ဆက်သွယ်ပေးပါမယ်ရှင့်။",
+        "waiting": "⏳ အော်ဒါ {order_no} ကို စစ်ဆေးနေပါတယ်ရှင့်။ ခဏလေး စောင့်ပေးပါဦးရှင့်။ 🙏",
     },
     "en": {
         "confirmed": "✅ The shop has accepted your order {order_no}.",
@@ -4608,6 +5001,7 @@ STATUS_NOTIFY_TEXT = {
         "delivering": "🚚 Your order {order_no} is on its way.",
         "delivered": "✅ Your order {order_no} has been delivered. Thank you! 🙏",
         "cancelled": "❌ Your order {order_no} has been cancelled. The admin will contact you.",
+        "waiting": "⏳ We're checking your order {order_no}. Please wait a moment. 🙏",
     },
     "th": {
         "confirmed": "✅ ร้านรับออเดอร์ {order_no} แล้วค่ะ",
@@ -4615,6 +5009,7 @@ STATUS_NOTIFY_TEXT = {
         "delivering": "🚚 ออเดอร์ {order_no} กำลังจัดส่งค่ะ",
         "delivered": "✅ จัดส่งออเดอร์ {order_no} เรียบร้อยแล้วค่ะ ขอบคุณค่ะ 🙏",
         "cancelled": "❌ ออเดอร์ {order_no} ถูกยกเลิกแล้วค่ะ แอดมินจะติดต่อกลับไปค่ะ",
+        "waiting": "⏳ กำลังตรวจสอบออเดอร์ {order_no} ค่ะ กรุณารอสักครู่นะคะ 🙏",
     },
     "zh": {
         "confirmed": "✅ 商家已接受您的订单 {order_no}。",
@@ -4622,7 +5017,26 @@ STATUS_NOTIFY_TEXT = {
         "delivering": "🚚 您的订单 {order_no} 正在配送中。",
         "delivered": "✅ 您的订单 {order_no} 已送达，谢谢！🙏",
         "cancelled": "❌ 您的订单 {order_no} 已取消，管理员会联系您。",
+        "waiting": "⏳ 正在确认您的订单 {order_no}，请稍等。🙏",
     },
+}
+DELIVERED_THANKS_TEXT = {
+    # Closing blessing + thanks sent after the delivered notice (Min
+    # 2026-11-23, verbatim Burmese). th + zh are DRAFTS for Min to check.
+    "my": "နေ့ရက်တိုင်း ပျော်ရွှင်မှုတွေနဲ့ ပြည့်နှက်နေပါစေ။ 💕\n\nနောက်တစ်ကြိမ်လည်း ပြန်လည်ဝန်ဆောင်မှုပေးခွင့်ရပါစေ။ အားပေးမှုအတွက် အထူးကျေးဇူးတင်ပါတယ်ရှင့်။ 😍💜",
+    "en": "May every day be filled with happiness. 💕\n\nWe hope to have the chance to serve you again. Thank you so much for your support. 😍💜",
+    "th": "ขอให้ทุกวันเต็มไปด้วยความสุขนะคะ 💕\n\nหวังว่าจะได้มีโอกาสให้บริการอีกครั้งนะคะ ขอบคุณมากๆ สำหรับการสนับสนุนค่ะ 😍💜",
+    "zh": "愿每一天都充满快乐。💕\n\n希望能再次为您服务。非常感谢您的支持。😍💜",
+}
+
+STATUS_PRICE_LABELS = {
+    # Items / fee / total lines for the delivering notice (Min
+    # 2026-11-23): the customer pays cash on delivery, so the
+    # reminder restates what is owed. my + en final; th + zh DRAFTS.
+    "my": ("ပစ္စည်းဖိုး", "ပို့ဆောင်ခ", "စုစုပေါင်း"),
+    "en": ("Items", "Delivery fee", "Total"),
+    "th": ("ค่าสินค้า", "ค่าส่ง", "รวมทั้งหมด"),
+    "zh": ("商品价格", "配送费", "总计"),
 }
 STATUS_NOTIFY_MAX_AGE_HOURS = 24
 
@@ -4670,6 +5084,37 @@ def build_status_notification(order_no, status, lang):
     if template is None:
         return None
     return template.format(order_no=order_no)
+
+
+def _delivering_price_lines(conn, order_id, lang):
+    """Items/fee/total reminder appended to the 'delivering'
+    notice only (Min 2026-11-23). Returns None when no honest
+    total exists (priceless items, or the fee not set yet) — a
+    guessed total must never reach the customer."""
+    try:
+        order = load_api_order(conn, order_id)
+    except Exception:
+        return None
+    if not isinstance(order, dict):
+        return None
+    _item_lines, items_total, _priceless = _voucher_items(order)
+    try:
+        _frow = conn.execute(
+            "SELECT delivery_fee FROM orders WHERE id=?", (order_id,)
+        ).fetchone()
+        fee = _frow[0] if _frow else None
+    except Exception:
+        fee = None
+    if items_total is None or fee is None:
+        return None
+    labels = STATUS_PRICE_LABELS.get(lang) or STATUS_PRICE_LABELS.get(DEFAULT_LANG)
+    return "\n".join(
+        [
+            f"{labels[0]}: {items_total:g} ဘတ်",
+            f"{labels[1]}: {fee:g} ဘတ်",
+            f"{labels[2]}: {items_total + fee:g} ဘတ်",
+        ]
+    )
 
 
 def _parse_event_time(value):
@@ -4813,6 +5258,29 @@ async def notify_status_changes_job(context):
                     )
                 except Exception:
                     pass
+            # Ready convergence (v19.79): a move to `delivering`
+            # from the dashboard (merchant/owner Ready) must call
+            # the rider exactly like the Telegram Ready tap — this
+            # job is the only process that sees dashboard events.
+            # Best-effort: never blocks the customer message.
+            # Skipped for test orders, rejected/closed orders, and
+            # orders that already have an active delivery (the guard
+            # inside create_and_assign_delivery makes retries safe).
+            if status == "delivering":
+                try:
+                    _orow = conn.execute(
+                        "SELECT COALESCE(is_test,0), COALESCE(status,'new') FROM orders WHERE id=?",
+                        (order_id,),
+                    ).fetchone()
+                except Exception:
+                    _orow = None
+                if (_orow is not None and not _orow[0]
+                        and _orow[1] not in ("shop_rejected", "closed")
+                        and not get_active_delivery_for_order(order_id)):
+                    try:
+                        await maybe_auto_assign_delivery(context, order_no)
+                    except Exception:
+                        pass
             # Rider lookup (v19.57, Min 2026-11-21): a dashboard
             # status change never reached the rider — they only heard
             # from the job card. The order's active delivery (if any)
@@ -4846,6 +5314,12 @@ async def notify_status_changes_job(context):
                     event_id, status,
                 )
                 continue
+            if status == "delivering":
+                _prices = _delivering_price_lines(
+                    conn, order_id, get_user_lang(customer_chat_id) or DEFAULT_LANG
+                )
+                if _prices:
+                    text = text + "\n" + _prices
             customer_sent = False
             try:
                 await context.bot.send_message(chat_id=int(customer_chat_id), text=text)
@@ -4857,6 +5331,19 @@ async def notify_status_changes_job(context):
                 except Exception:
                     logger.exception("status notify: unclaim failed for event %s", event_id)
             if customer_sent:
+                if status == "delivered":
+                    _thanks = DELIVERED_THANKS_TEXT.get(
+                        get_user_lang(customer_chat_id) or DEFAULT_LANG
+                    ) or DELIVERED_THANKS_TEXT.get(DEFAULT_LANG)
+                    if _thanks:
+                        try:
+                            await context.bot.send_message(
+                                chat_id=int(customer_chat_id), text=_thanks
+                            )
+                        except Exception:
+                            logger.exception(
+                                "status notify: thanks send failed for %s", order_no
+                            )
                 await _tell_rider_status(context, rider_chat_id, customer_chat_id, status, order_no)
     finally:
         conn.close()
@@ -5154,14 +5641,16 @@ async def request_shop_video(update, context, data, msg):
 
 
 def _audit_shop_decision(shop_name, order_no, decision):
-    """Write the shop's ✅/❌ into audit_log (Dashboard → မှတ်တမ်း).
+    """Write the shop's ✅/❌/🍳 decision into audit_log (Dashboard → မှတ်တမ်း).
 
     The bot-card decision used to reach Min only as a Telegram message;
     now it is also a permanent, undeletable log row, next to the
     dashboard's own entries (same columns as the API's _audit).
     Best-effort only — never raises into the shop flow.
     """
-    action = "shop_order.confirm" if decision == "shop_ok" else "shop_order.reject"
+    action = ("shop_order.confirm" if decision == "shop_ok" else
+              "shop_order.wait" if decision == "shop_wait" else
+              "shop_order.ready" if decision == "shop_ready" else "shop_order.reject")
     try:
         conn = db_connect()
         try:
@@ -5186,18 +5675,21 @@ def _audit_shop_decision(shop_name, order_no, decision):
 
 async def shop_order_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Shop taps ✅ / ❌ on its order card; Min + customer are told.
+    ⏳ Wait (Min 2026-11-24) only holds the order — the shop may
+    still accept/reject after, and the customer is told directly.
 
     Only the shop's owner (or Min) may decide, and only once — a
     second tap is told the order is already decided. On confirm,
-    the bot auto-creates the delivery and sends the job card to
-    the nearest rider (owner's decision 2026-11-11); /deliver
-    covers the manual case.
+    the card is edited in place to a single Ready button; the
+    rider is called only when the shop taps Ready (food prepared,
+    v19.79, Min's decision) — never at accept. /deliver covers
+    the manual case.
     """
     q = update.callback_query
     await safe_answer(q)
     data = str(q.data or "")
     decision, _, order_no = data.partition(":")
-    if decision not in ("shop_ok", "shop_no") or not order_no:
+    if decision not in ("shop_ok", "shop_no", "shop_wait") or not order_no:
         return
     row = get_order_by_no(order_no)
     if not row:
@@ -5218,6 +5710,65 @@ async def shop_order_decision(update: Update, context: ContextTypes.DEFAULT_TYPE
     if update.effective_chat.id not in allowed:
         await q.answer("တောင်းပန်ပါတယ်ရှင့်။ ဒါကို ဆုံးဖြတ်ဖို့ ခွင့်ပြုချက် မရှိပါဘူး။", show_alert=True)
         return
+    if decision == "shop_wait":
+        # Wait is NOT a decision: the shop may still tap accept/reject
+        # after. Hold the order (order_status 'waiting') so the
+        # owner's repeat alarm stops, and tell the customer directly
+        # here — no order_status_events row, so the status-notify job
+        # never double-sends.
+        try:
+            conn = db_connect()
+            try:
+                cur = conn.execute(
+                    "SELECT status, COALESCE(order_status,'pending') FROM orders WHERE order_no=?",
+                    (order_no,),
+                ).fetchone()
+                if cur is not None and cur[0] not in (None, "new"):
+                    await q.answer("ဒီအော်ဒါကို ဆုံးဖြတ်ပြီးသားပါရှင့်။", show_alert=True)
+                    return
+                if cur is not None and cur[1] == "waiting":
+                    await q.answer("စောင့်ဆိုင်းထားပြီးသားပါရှင့်။", show_alert=True)
+                    return
+                if cur is None or cur[1] != "pending":
+                    await q.answer("ဒီအော်ဒါကို ဆုံးဖြတ်ပြီးသားပါရှင့်။", show_alert=True)
+                    return
+                upd = conn.execute(
+                    "UPDATE orders SET order_status='waiting' WHERE order_no=? "
+                    "AND COALESCE(order_status,'pending')='pending'",
+                    (order_no,),
+                )
+                conn.commit()
+                if upd.rowcount != 1:
+                    await q.answer("ဒီအော်ဒါကို ဆုံးဖြတ်ပြီးသားပါရှင့်။", show_alert=True)
+                    return
+            finally:
+                conn.close()
+        except Exception:
+            logger.exception("shop wait: order %s", order_no)
+            await q.answer("တောင်းပန်ပါတယ်ရှင့်။ ထပ်ကြိုးစားပေးပါ။", show_alert=True)
+            return
+        _audit_shop_decision(shop_name, order_no, decision)
+        owner_text = (
+            f"⏳ ဆိုင် ({shop_name}) က အော်ဒါ {order_no} ကို ခဏစောင့်ခိုင်းထားပါတယ်။ စစ်ဆေးနေတုန်းပါတဲ့။"
+        )
+        customer_text = (
+            f"⏳ ဆိုင်က အော်ဒါ {order_no} ကို စစ်ဆေးနေပါတယ်ရှင့်။ ခဏလေး စောင့်ပေးပါဦးနော်။ 🙏"
+        )
+        shop_text = "ခဏစောင့်ခိုင်းတာ မှတ်ထားလိုက်ပါပြီနော်။ စစ်ဆေးပြီးရင် လက်ခံမလား၊ မခံဘူးလား ပြောပေးပါနော်။"
+        if OWNER_CHAT_ID:
+            try:
+                await context.bot.send_message(chat_id=int(OWNER_CHAT_ID), text=owner_text)
+            except Exception:
+                pass
+        if customer_chat_id:
+            try:
+                await context.bot.send_message(
+                    chat_id=int(customer_chat_id), text=customer_text
+                )
+            except Exception:
+                pass
+        await q.message.reply_text(shop_text)
+        return
     status = "shop_confirmed" if decision == "shop_ok" else "shop_rejected"
     if not set_order_status(order_no, status):
         await q.answer("ဒီအော်ဒါကို ဆုံးဖြတ်ပြီးသားပါရှင့်။", show_alert=True)
@@ -5230,23 +5781,23 @@ async def shop_order_decision(update: Update, context: ContextTypes.DEFAULT_TYPE
     if decision == "shop_ok":
         owner_text = (
             f"✅ ဆိုင် ({shop_name}) က အော်ဒါ {order_no} ကို "
-            "လက်ခံလိုက်ပါပြီ။ ပြင်ဆင်နေပါပြီ။"
+            "လက်ခံလိုက်ပါပြီ။ ပစ္စည်း ပြင်ဆင်နေပါပြီ။"
         )
         customer_text = (
             f"✅ ဆိုင်က အော်ဒါ {order_no} ကို လက်ခံလိုက်ပါပြီရှင့်။ "
-            "ပြင်ဆင်ပြီးရင် Rider လွှတ်ပေးပါမယ်။ ကျေးဇူးတင်ပါတယ်ရှင့်။ 🙏"
+            "ပစ္စည်း ပြင်ဆင်ပြီးရင် Rider လွှတ်ပေးပါမယ်နော်။ ကျေးဇူးတင်ပါတယ်ရှင့်။ 🙏"
         )
-        shop_text = "✅ လက်ခံလိုက်ပါပြီ။ ပြင်ဆင်ပေးပါနော်။"
+        shop_text = "✅ လက်ခံလိုက်ပါပြီနော်။ ပစ္စည်း ပြင်ဆင်ပေးပါ။ ပစ္စည်း အဆင်သင့်ဖြစ်ပြီဆိုရင် အောက်က «🍳 ပြင်ဆင်ပြီးပြီ» ကို နှိပ်လိုက်ပါနော် — အဲဒါ နှိပ်လိုက်တာနဲ့ Rider ကို လွှတ်ပေးလိုက်မှာပါ။"
     else:
         owner_text = (
             f"❌ ဆိုင် ({shop_name}) က အော်ဒါ {order_no} ကို "
-            "လက်မခံနိုင်ပါဘူး။ Customer ကို ဆက်သွယ်ပေးပါ။"
+            "လက်မခံနိုင်ဘူးတဲ့။ Customer ကို ဆက်သွယ်ပေးပါနော်။"
         )
         customer_text = (
             f"တောင်းပန်ပါတယ်ရှင့်။ ဆိုင်က အော်ဒါ {order_no} ကို "
-            "လက်မခံနိုင်လို့ Admin က ဆက်သွယ်ပြီး ကူညီပေးပါမယ်ရှင့်။ 🙏"
+            "လက်မခံနိုင်ဘူးတဲ့။ Admin က ဆက်သွယ်ပြီး ကူညီပေးပါမယ်ရှင့်။ 🙏"
         )
-        shop_text = "လက်မခံနိုင်တာ မှတ်ထားလိုက်ပါပြီရှင့်။ Admin ကို အကြောင်းကြားထားပါတယ်ရှင့်။"
+        shop_text = "လက်မခံနိုင်တာ သိပါပြီနော်။ Admin ကို အကြောင်းကြားထားပါပြီ။ ကျေးဇူးတင်ပါတယ်နော်။"
     if OWNER_CHAT_ID:
         try:
             await context.bot.send_message(chat_id=int(OWNER_CHAT_ID), text=owner_text)
@@ -5259,24 +5810,141 @@ async def shop_order_decision(update: Update, context: ContextTypes.DEFAULT_TYPE
             )
         except Exception:
             pass
+    _sent_reply = False
     if decision == "shop_ok":
-        # Auto-assign (2026-11-11, owner's decision): the nearest
-        # rider gets the job card. Best-effort only — a failure is
-        # reported to Min inside, and never blocks the shop flow.
+        # Ready step (v19.79, Min's decision): the rider is called
+        # only when the shop taps Ready (food prepared) — never at
+        # accept. Replace the card's buttons with the single Ready
+        # button, in place; if the edit fails, send a new message
+        # carrying the button instead (best-effort).
+        _ready_kb = InlineKeyboardMarkup([[
+            _shop_card_button("🍳 ပြင်ဆင်ပြီးပြီ", callback_data=f"shop_ready:{order_no}", style="primary"),
+        ]])
         try:
-            await maybe_auto_assign_delivery(context, order_no)
+            await q.edit_message_reply_markup(reply_markup=_ready_kb)
+        except Exception:
+            try:
+                await q.message.reply_text(shop_text, reply_markup=_ready_kb)
+                _sent_reply = True
+            except Exception:
+                pass
+    if not _sent_reply:
+        await q.message.reply_text(shop_text)
+
+
+async def shop_order_ready(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Shop taps the Ready button on its order card: the food is
+    prepared, so the rider is called now (v19.79, Min's decision).
+
+    Only the shop's owner (or Min) may tap it, and only after the
+    shop has accepted (bot status 'shop_confirmed'). The order
+    moves to order_status 'delivering' (rowcount-gated, so a double
+    tap writes one event), the tap is audited as shop_order.ready,
+    and the existing rider path is called. The button is then
+    removed. Test orders are refused, as are rejected/closed
+    orders; an order that already has an active delivery is not
+    re-created. The state write follows the established bot pattern
+    (Wait/cancel paths): direct SQL, guarded to non-terminal
+    values, deliberately bypassing the API's ORDER_NEXT check.
+    """
+    q = update.callback_query
+    await safe_answer(q)
+    data = str(q.data or "")
+    action, _, order_no = data.partition(":")
+    if action != "shop_ready" or not order_no:
+        return
+    row = get_order_by_no(order_no)
+    if not row:
+        await q.answer("တောင်းပန်ပါတယ်ရှင့်။ ဒီအော်ဒါကို မတွေ့တော့ပါဘူး။", show_alert=True)
+        return
+    shop_name = row[13]
+    bot_status = row[15]
+    is_test = row[17]
+    shop_chat_id = get_shop_owner_chat_id(shop_name)
+    allowed = {shop_chat_id}
+    if OWNER_CHAT_ID:
+        try:
+            allowed.add(int(OWNER_CHAT_ID))
+        except (TypeError, ValueError):
+            pass
+    allowed.discard(None)
+    if update.effective_chat.id not in allowed:
+        await q.answer("တောင်းပန်ပါတယ်ရှင့်။ ဒါကို ဆုံးဖြတ်ဖို့ ခွင့်ပြုချက် မရှိပါဘူး။", show_alert=True)
+        return
+    if is_test:
+        await q.answer(f"🧪 {order_no} က စမ်းသပ်အော်ဒါ (TEST) ဖြစ်ပါတယ်ရှင့်။ " + "Delivery ဖန်တီးမပေးပါ။", show_alert=True)
+        return
+    if bot_status != "shop_confirmed":
+        if bot_status in ("shop_rejected", "closed"):
+            await q.answer("ဒီအော်ဒါကို ဆုံးဖြတ်ပြီးသားပါရှင့်။", show_alert=True)
+        else:
+            await q.answer("အရင် «✅ လက်ခံမယ်» ကို နှိပ်ပေးပါဦးရှင့်။", show_alert=True)
+        return
+    # State advance: delivering, unless the order is already terminal.
+    # Rowcount-gated so a double tap writes no second event.
+    changed = False
+    try:
+        conn = db_connect()
+        try:
+            cur = conn.execute(
+                "SELECT COALESCE(order_status,'pending') FROM orders WHERE order_no=?",
+                (order_no,),
+            ).fetchone()
+            if cur is not None and cur[0] in ("delivered", "cancelled"):
+                await q.answer("ဒီအော်ဒါကို ဆုံးဖြတ်ပြီးသားပါရှင့်။", show_alert=True)
+                return
+            upd = conn.execute(
+                "UPDATE orders SET order_status='delivering' WHERE order_no=? "
+                "AND COALESCE(order_status,'pending') NOT IN ('delivered','cancelled','delivering')",
+                (order_no,),
+            )
+            conn.commit()
+            changed = upd.rowcount == 1
+            if changed:
+                conn.execute(
+                    "INSERT INTO order_status_events(order_id,status,note,actor_type,created_at) VALUES(?,?,?,?,?)",
+                    (row[0], "delivering", None, "shop",
+                     datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        logger.exception("shop ready: state write failed for %s", order_no)
+        await q.answer("တောင်းပန်ပါတယ်ရှင့်။ ထပ်ကြိုးစားပေးပါ။", show_alert=True)
+        return
+    if changed:
+        _audit_shop_decision(shop_name, order_no, "shop_ready")
+    if get_active_delivery_for_order(row[0]):
+        # Rider already called (dashboard Ready, or an earlier tap):
+        # say so, do not create a second delivery.
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
             pass
-    await q.message.reply_text(shop_text)
+        await q.message.reply_text("Rider ကို အလုပ် ပို့ပေးပြီးသားပါရှင့်။")
+        return
+    try:
+        await maybe_auto_assign_delivery(context, order_no)
+    except Exception:
+        pass
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await q.message.reply_text("✅ ရပါပြီနော် — Rider ကို လွှတ်ပေးလိုက်ပါပြီ။ ပစ္စည်း လာယူဖို့ ပြောထားပါတယ်။")
 
 
 # --- Fee-confirm (2026-11-20, v19.54, Min's decision) -------------------
 # Min types the EXACT delivery fee per order in the Dashboard (30 baht
 # is only the minimum, never the fee itself). The fee job asks the
 # customer to accept it; only after the customer accepts does the order
-# go to the shop — and only after the shop confirms does the rider get
-# the job card (maybe_auto_assign_delivery, already wired). A declined
+# go to the shop — and only after the shop taps Ready (food prepared,
+# v19.79) does the rider get the job card (maybe_auto_assign_delivery,
+# called from the Ready handler and the status-notify job). A declined
 # fee cancels the order and the shop never hears about it.
+# Min 2026-11-23: an ownerless order (no shop to confirm)
+# sends the rider job card the moment the fee is accepted.
 
 
 def _ensure_fee_columns(conn):
@@ -5292,23 +5960,199 @@ def _ensure_fee_columns(conn):
         # marks it when the shop card is sent for an accepted phone
         # order (or when no separate shop card is needed).
         ("shop_card_sent", "ALTER TABLE orders ADD COLUMN shop_card_sent INTEGER NOT NULL DEFAULT 0"),
+        # Voucher + Telegram identity (2026-11-22, v19.59, shared with
+        # the API migration): items_json + telegram_username. The bot
+        # must not assume they exist — both processes share orders.db.
+        ("telegram_username", "ALTER TABLE orders ADD COLUMN telegram_username TEXT"),
+        ("items_json", "ALTER TABLE orders ADD COLUMN items_json TEXT"),
     ):
         if name not in cols:
             conn.execute(ddl)
 
 
-def _fee_message_text(order_no, fee, fee_note):
-    """The fee-confirm message to the customer: warm, gentle, with
-    compassion (Min's standing rule). The middle reason line is only
-    there when Min typed a reason — and never when the fee is just the
-    30-baht minimum."""
+def _stage_label(order_status, fee_status):
+    """Min's 4 workflow stages (2026-11-22, point 6) as a DISPLAY label.
+    Internal order statuses stay unchanged; preparing/delivering are
+    their own steps (Min 2026-11-22: step by step)."""
+    if order_status == "cancelled" or fee_status == "declined":
+        return "ပယ်ဖျက်ပြီး"
+    if order_status == "delivered":
+        return "ပို့ပြီး"
+    if order_status == "preparing":
+        return "ပြင်ဆင်နေသည်"
+    if order_status == "delivering":
+        return "ပို့နေသည်"
+    if order_status == "waiting":
+        return "စောင့်ဆိုင်းနေသည်"
+    if order_status == "confirmed" or fee_status == "accepted":
+        return "အတည်ပြုပြီး"
+    if order_status == "pending" and fee_status == "pending":
+        return "ဧည့်သည် အတည်ပြုရန် စောင့်နေဆဲ"
+    return "အော်ဒါဝင်"
+
+
+def _voucher_items(order):
+    """(lines, priced_total, has_priceless) from order['items_json'];
+    falls back to the stored item text with no computable total.
+    Option sub-lines follow each item line; option prices are
+    informational only and never enter totals.
+    Prices are display-only — never invented, never trusted for money."""
+    raw = order.get("items_json") if isinstance(order, dict) else None
+    items = None
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list) and parsed:
+                items = parsed
+        except ValueError:
+            items = None
+    if not items:
+        text = (order.get("item") or "").strip() if isinstance(order, dict) else ""
+        if not text:
+            return [], None, False
+        # Fallback: the stored text already carries the app's own
+        # wording (prices included when the app knew them) — show it
+        # as-is, compute no total, claim no missing price.
+        return [f"• {text}"], None, False
+    lines, total, priced_any, priceless = [], 0.0, False, False
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            qty = int(it.get("qty") or 1)
+        except (TypeError, ValueError):
+            qty = 1
+        price = it.get("price")
+        if isinstance(price, (int, float)) and not isinstance(price, bool) and price >= 0:
+            line_total = price * qty
+            if qty > 1:
+                lines.append(f"• {name} + {qty} ({price:g} ဘတ် × {qty} = {line_total:g} ဘတ်)")
+            else:
+                lines.append(f"• {name} + {qty} ({price:g} ဘတ်)")
+            total += line_total
+            priced_any = True
+            lines.extend(_item_option_lines(it))
+        else:
+            lines.append(f"• {name} + {qty} — ဈေးနှုန်း ဆိုင်အတည်ပြုရန်")
+            priceless = True
+            lines.extend(_item_option_lines(it))
+    return lines, (total if priced_any else None), priceless
+
+
+def _voucher_address_lines(order, drop_label=False):
+    """Full address lines for the voucher: the drop-off place plus the
+    customer's GPS/Maps line when it adds information."""
+    lines = []
+    try:
+        place = fmt_place(order['dropoff'])
+        lines.append(place if drop_label else f"ပို့ရမည့်လိပ်စာ: {place}")
+    except Exception:
+        pass
+    loc = order.get("customer_location") if isinstance(order, dict) else None
+    if isinstance(loc, dict):
+        joined = "\n".join(lines)
+        maps_url = str(loc.get("maps_url") or "")
+        address = str(loc.get("address") or "")
+        if maps_url and maps_url not in joined:
+            lines.append(f"📍 {maps_url}")
+        if address and address not in joined:
+            lines.append(f"🏠 {address}")
+    return lines
+
+
+def _fee_message_text(order_no, fee, fee_note, order=None):
+    """The fee-confirm VOUCHER to the customer (Min's points 13/14/16):
+    items + prices + full address + fee + total, with ✅/❌ below it.
+    Warm, gentle, with compassion (Min's standing rule). Without an
+    order dict it stays the short fee-only message."""
+    if not isinstance(order, dict):
+        lines = [
+            f"မင်္ဂလာပါရှင့် 🙏 အော်ဒါ {order_no} အတွက် ပို့ဆောင်ခ {fee:g} ဘတ် ဖြစ်ပါတယ်ရှင့်။",
+        ]
+        if fee_note:
+            lines.append(fee_note)
+        lines.append("လက်ခံပါသလား ရှင့် — အောက်က ခလုတ်လေးနဲ့ ရွေးပေးပါနော်၊ ကျေးဇူးတင်ပါတယ်ရှင့် 💜")
+        return "\n".join(lines)
+    customer_name = (order.get("customer_name") or "").strip() or "—"
+    phone = (order.get("sender_phone") or order.get("receiver_phone") or "").strip() or "—"
     lines = [
-        f"မင်္ဂလာပါရှင့် 🙏 အော်ဒါ {order_no} အတွက် ပို့ဆောင်ခ {fee:g} ဘတ် ဖြစ်ပါတယ်ရှင့်။",
+        "မင်္ဂလာပါရှင့် 🙏",
+        f"Order {order_no} အတွက် ဘေလ်စလစ်လေး ပို့ပေးလိုက်ပါတယ်ရှင့် 🧾",
+        "မှာယူသူ အချက်အလက်",
+        f"👤 အမည်: {customer_name}",
+        f"📞 ဖုန်း: {phone}",
+        "မှာထားတဲ့ ပစ္စည်း",
     ]
+    item_lines, items_total, has_priceless = _voucher_items(order)
+    lines.extend(item_lines or ["• —"])
+    if items_total is not None:
+        lines.append(f"• ပစ္စည်းဖိုး: {items_total:g} ဘတ်")
+    if has_priceless:
+        lines.append("ဈေးမပါတဲ့ ပစ္စည်းဈေးကို ဆိုင်က အတည်ပြုပေးပါမယ်ရှင့်။")
+    lines.append(f"• ပို့ဆောင်ခ: {fee:g} ဘတ်")
+    if items_total is not None:
+        lines.append(f"• စုစုပေါင်း: {items_total + fee:g} ဘတ်")
+    lines.append("ပို့ပေးရမယ့် လိပ်စာ")
+    lines.extend(_voucher_address_lines(order, drop_label=True))
     if fee_note:
         lines.append(fee_note)
-    lines.append("လက်ခံပါသလား ရှင့် — အောက်က ခလုတ်လေးနဲ့ ရွေးပေးပါနော်၊ ကျေးဇူးတင်ပါတယ်ရှင့် 💜")
+    lines.append("အထက်ပါ အမည်၊ ဖုန်းနံပါတ်၊ လိပ်စာ နဲ့ ဈေးနှုန်းတွေ မှန်ကန်ရဲ့လား တစ်ချက်စစ်ပေးပါဦးနော် 😍 မှန်ရင် အောက်က ခလုတ်နှစ်ခုထဲက အဆင်ပြေရာလေးနဲ့ အတည်ပြုပေးပါနော်။")
     return "\n".join(lines)
+
+
+def contact_keyboard():
+    """Contact button under the order-confirmed message (Min
+    2026-11-23; Min 12:02: the button is Min Min's own account
+    (t.me/MMK2958) — the SafeDeliveryone link sent at 11:56 was
+    a mistake. The phone number is a text line
+    in the message itself — Telegram rejects tel: URLs in
+    inline keyboards (BUTTON_URL_INVALID), which silently
+    killed the whole confirmed message on 2026-11-23."""
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("💬 Min Min", url="https://t.me/MMK2958"),
+            ]
+        ]
+    )
+
+
+def _identity_lines(order):
+    """Name + phone lines, the voucher's 'မှာယူသူ အချက်အလက်'
+    section in the same shape (Min 2026-11-23: the confirmed
+    message must carry them too). Same fallbacks as the voucher:
+    '—' when unknown."""
+    customer_name = (order.get("customer_name") or "").strip() or "—"
+    phone = (order.get("sender_phone") or order.get("receiver_phone") or "").strip() or "—"
+    return [f"👤 အမည်: {customer_name}", f"📞 ဖုန်း: {phone}"]
+
+
+def _final_order_text(order, order_no, fee):
+    """Customer order-confirmed message — Min's sample 2026-11-23,
+    word for word, plus the name + phone section he asked for at
+    11:03 and the rider-contact line he asked for at 11:26. Items and prices are DELIBERATELY absent: the voucher
+    above already showed them once. `fee` stays in the signature
+    (both call sites pass it) but is unused here; the delivering
+    notice carries the prices reminder instead. Min 12:00: the
+    business phone line (📞 09441582958) was added here and the
+    tel: button removed — Telegram rejects tel: URLs."""
+    parts = [
+        "ကျေးဇူးအများကြီးတင်ပါတယ်ရှင့် 🙏 Order ကို အတည်ပြုပေးတဲ့အတွက် စိတ်ချမ်းသာအပူအပင်ကင်းပြီး ပျော်ရွှင်မှုတွေနဲ့ နေ့ရက်တိုင်းကို ဖြတ်သန်းနိုင်ပါစေရှင် ✨",
+        f"✅ Order အတည်ပြုပြီး ({order_no})",
+        "မှာယူသူ အချက်အလက်",
+    ]
+    parts.extend(_identity_lines(order))
+    parts.append("ပို့ပေးရမယ့် လိပ်စာ")
+    parts.extend(_voucher_address_lines(order, drop_label=True))
+    parts.append(
+        "အခု ဆိုင်ဘက်ကို ဆက်သွယ်ပြီး မှာထားတာလေး ပြင်ဆင်ခိုင်းနေပါပြီရှင့်။ အဆင်သင့်ဖြစ်တာနဲ့ Rider လွှတ်ပေးပါမယ်နော်။ ခဏလေး စောင့်ဆိုင်းပေးပါဦးရှင့် 🛵💨"
+    )
+    parts.append("လာပို့မဲ့ Rider အကောင့်ကို အောက်မှာချပေးထားပါတယ်ရှင့်")
+    parts.append("📞 09441582958")
+    return "\n\n".join(parts)
 
 
 async def fee_confirm_job(context):
@@ -5334,7 +6178,7 @@ async def fee_confirm_job(context):
             rows = conn.execute(
                 "SELECT id, order_no, customer_chat_id, delivery_fee, fee_note FROM orders "
                 "WHERE fee_status='pending' AND COALESCE(fee_msg_sent,0)=0 "
-                "AND COALESCE(is_test,0)=0 AND COALESCE(order_status,'pending')='pending' "
+                "AND COALESCE(is_test,0)=0 AND COALESCE(order_status,'pending') IN ('pending','waiting') "
                 "AND customer_chat_id IS NOT NULL ORDER BY id"
             ).fetchall()
         except Exception:
@@ -5353,8 +6197,13 @@ async def fee_confirm_job(context):
                 logger.exception("fee confirm: claim failed for %s", order_no)
                 continue
             try:
+                try:
+                    _order = load_api_order(conn, order_id)
+                except Exception:
+                    logger.exception("fee confirm: cannot load order %s", order_no)
+                    _order = None
                 fee_text = _fee_message_text(
-                    order_no, fee if fee is not None else 30, fee_note
+                    order_no, fee if fee is not None else 30, fee_note, _order
                 )
                 kb = InlineKeyboardMarkup([[
                     InlineKeyboardButton("✅ လက်ခံမယ်", callback_data=f"fee_ok:{order_no}"),
@@ -5452,7 +6301,9 @@ async def fee_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     shop_notified = None
     if decision == "fee_ok" and order is not None:
         try:
-            shop_notified = await notify_shop_of_order(context, order, order_no)
+            shop_notified = await notify_shop_of_order(
+                context, order, order_no, fee, _stage_label("confirmed", "accepted")
+            )
         except Exception:
             logger.exception("fee decision: shop card failed for %s", order_no)
             shop_notified = None
@@ -5475,22 +6326,29 @@ async def fee_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     _c2.close()
         except Exception:
             logger.exception("fee decision: shop_card_sent mark failed for %s", order_no)
+    # Min 2026-11-23: no shop to confirm (ownerless order) ->
+    # the rider gets the job card the moment the fee is accepted.
+    if decision == "fee_ok" and order is not None:
+        try:
+            if not _shop_card_needed(order):
+                await maybe_auto_assign_delivery(context, order_no)
+        except Exception:
+            logger.exception("fee decision: auto-assign failed for %s", order_no)
     if decision == "fee_ok":
-        if shop_notified:
-            owner_text = (
-                f"✅ Customer က အော်ဒါ {order_no} ရဲ့ ပို့ခ {fee:g} ဘတ် "
-                "လက်ခံလိုက်ပါပြီ — ဆိုင်ကို အော်ဒါ ပို့ပေးလိုက်ပါပြီ။"
-            )
-        else:
-            owner_text = (
-                f"✅ Customer က အော်ဒါ {order_no} ရဲ့ ပို့ခ {fee:g} ဘတ် "
-                f"လက်ခံလိုက်ပါပြီ — ဒါပေမယ့် ဆိုင်ရှင် ({shop_name or '?'}) ကို "
-                "ဆက်သွယ်မရပါ။ ဆိုင်ကို ဖုန်းဆက်ပြီး အကြောင်းကြားပေးပါ။"
-            )
-        customer_text = (
-            f"ကျေးဇူးတင်ပါတယ်ရှင့် 🙏 ပို့ခ {fee:g} ဘတ် လက်ခံပေးလို့ — "
-            "ဆိုင်ကို ဆက်သွယ်ပေးနေပါပြီ။ ပြင်ဆင်ပြီးရင် Rider လွှတ်ပေးပါမယ်။"
+        try:
+            _ownerless = bool(order) and not _shop_card_needed(order)
+        except Exception:
+            _ownerless = False
+        owner_text = _owner_fee_accept_text(
+            "Customer", order_no, fee, bool(shop_notified), _ownerless, shop_name
         )
+        if order is not None:
+            customer_text = _final_order_text(order, order_no, fee)
+        else:
+            customer_text = (
+                f"ကျေးဇူးတင်ပါတယ်ရှင့် 🙏 ပို့ခ {fee:g} ဘတ် လက်ခံပေးလို့ — "
+                "ဆိုင်ကို ဆက်သွယ်ပေးနေပါပြီ။ ပြင်ဆင်ပြီးရင် Rider လွှတ်ပေးပါမယ်။"
+            )
     else:
         owner_text = (
             f"❌ Customer က အော်ဒါ {order_no} ရဲ့ ပို့ခ {fee:g} ဘတ် "
@@ -5501,6 +6359,9 @@ async def fee_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"အော်ဒါ {order_no} ကို ပယ်ဖျက်လိုက်ပါပြီ။ "
             "နောက်တစ်ခါ မှာယူရင် ကူညီပေးပါ့မယ်ရှင့်။"
         )
+    _uname = order.get("telegram_username") if isinstance(order, dict) else None
+    if _uname:
+        owner_text += f"\nCustomer Telegram: @{_uname}"
     if OWNER_CHAT_ID:
         try:
             await context.bot.send_message(chat_id=int(OWNER_CHAT_ID), text=owner_text)
@@ -5509,10 +6370,12 @@ async def fee_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if customer_chat_id:
         try:
             await context.bot.send_message(
-                chat_id=int(customer_chat_id), text=customer_text
+                chat_id=int(customer_chat_id),
+                text=customer_text,
+                reply_markup=contact_keyboard() if decision == "fee_ok" else None,
             )
         except Exception:
-            pass
+            logger.exception("fee decision: confirmed message failed for %s", order_no)
     try:
         await q.edit_message_reply_markup(reply_markup=None)
     except Exception:
@@ -5595,9 +6458,16 @@ async def fee_accept_job(context):
             fee = fee_row[0] if fee_row and fee_row[0] is not None else 30
             _who = "Phone customer" if not order.get("customer_chat_id") else "Customer"
             notified = None
-            if _shop_card_needed(order):
+            try:
+                _need_shop_card = _shop_card_needed(order)
+            except Exception:
+                logger.exception("fee accept: shop-card check failed for %s", order_no)
+                _need_shop_card = False
+            if _need_shop_card:
                 try:
-                    notified = await notify_shop_of_order(context, order, order_no)
+                    notified = await notify_shop_of_order(
+                        context, order, order_no, fee, _stage_label("confirmed", "accepted")
+                    )
                 except Exception:
                     logger.exception("fee accept: shop card failed for %s", order_no)
                     try:
@@ -5624,6 +6494,13 @@ async def fee_accept_job(context):
             except Exception:
                 logger.exception("fee accept: flag failed for %s", order_no)
                 continue
+            # Min 2026-11-23: no shop to confirm (ownerless
+            # order) -> the rider gets the job card at once.
+            if not _need_shop_card:
+                try:
+                    await maybe_auto_assign_delivery(context, order_no)
+                except Exception:
+                    logger.exception("fee accept: auto-assign failed for %s", order_no)
             # One honest message to Min: "sent to the shop" only when a
             # shop card really went out. When no shop could be reached
             # (ownerless shop), Min is told to call the shop — the old
@@ -5631,17 +6508,13 @@ async def fee_accept_job(context):
             # order is proceeding.
             if OWNER_CHAT_ID:
                 try:
-                    if notified:
-                        _txt = (
-                            f"✅ {_who} က အော်ဒါ {order_no} ရဲ့ ပို့ခ {fee:g} ဘတ် "
-                            "လက်ခံလိုက်ပါပြီ — ဆိုင်ကို အော်ဒါ ပို့ပေးလိုက်ပါပြီ။"
-                        )
-                    else:
-                        _txt = (
-                            f"✅ {_who} က အော်ဒါ {order_no} ရဲ့ ပို့ခ {fee:g} ဘတ် "
-                            f"လက်ခံလိုက်ပါပြီ — ဒါပေမယ့် ဆိုင်ရှင် ({order.get('shop') or '?'}) ကို "
-                            "ဆက်သွယ်မရပါ။ ဆိုင်ကို ဖုန်းဆက်ပြီး အကြောင်းကြားပေးပါ။"
-                        )
+                    _txt = _owner_fee_accept_text(
+                        _who, order_no, fee, bool(notified),
+                        not _need_shop_card, order.get("shop") or "?",
+                    )
+                    _uname = order.get("telegram_username") if isinstance(order, dict) else None
+                    if _uname:
+                        _txt += f"\nCustomer Telegram: @{_uname}"
                     await context.bot.send_message(
                         chat_id=int(OWNER_CHAT_ID), text=_txt
                     )
@@ -5652,13 +6525,11 @@ async def fee_accept_job(context):
                 try:
                     await context.bot.send_message(
                         chat_id=int(_cust),
-                        text=(
-                            f"ကျေးဇူးတင်ပါတယ်ရှင့် 🙏 ပို့ခ {fee:g} ဘတ် လက်ခံပေးလို့ — "
-                            "ဆိုင်ကို ဆက်သွယ်ပေးနေပါပြီ။ ပြင်ဆင်ပြီးရင် Rider လွှတ်ပေးပါမယ်။"
-                        ),
+                        text=_final_order_text(order, order_no, fee),
+                        reply_markup=contact_keyboard(),
                     )
                 except Exception:
-                    pass
+                    logger.exception("fee accept job: confirmed message failed for %s", order_no)
     finally:
         conn.close()
 
@@ -5831,7 +6702,6 @@ async def send_rider_job_card(context, delivery_id) -> bool:
         return False
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ လက်ခံမယ်", callback_data=f"rider_ok:{delivery_id}"),
-        InlineKeyboardButton("❌ လက်မခံနိုင်ဘူး", callback_data=f"rider_no:{delivery_id}"),
     ]])
     try:
         await context.bot.send_message(
@@ -5912,7 +6782,7 @@ async def create_and_assign_delivery(context, order_no, actor_type="system",
 
 
 async def maybe_auto_assign_delivery(context, order_no):
-    """Auto-assign after a shop confirms an order. Best-effort
+    """Auto-assign when the shop signals Ready (food prepared). Best-effort
     wrapper around create_and_assign_delivery — never raises, so
     the shop-decision flow always finishes. Returns the delivery
     id or None."""
@@ -5971,6 +6841,20 @@ async def rider_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context, customer_chat_id,
                 f"✅ Rider က အော်ဒါ {order_no} ကို လက်ခံလိုက်ပါပြီရှင့်။ "
                 "ဆိုင်ဆီ သွားယူနေပါပြီ။ ကျေးဇူးတင်ပါတယ်ရှင့်။ 🙏",
+            )
+            try:
+                _shop_chat_id = get_shop_owner_chat_id(order[13] if order else None)
+                if _shop_chat_id and OWNER_CHAT_ID:
+                    try:
+                        if _shop_chat_id == int(OWNER_CHAT_ID):
+                            _shop_chat_id = None
+                    except (TypeError, ValueError):
+                        pass
+            except Exception:
+                _shop_chat_id = None
+            await _tell_chat(
+                context, _shop_chat_id,
+                f"🚚 Rider {rider_name} ရောက်ပါပြီရှင့်။ အော်ဒါ {order_no} ရဲ့ ပစ္စည်း လာယူပါမယ်ရှင့်။ ကျေးဇူးတင်ပါတယ်ရှင့်။",
             )
             kb = InlineKeyboardMarkup([[
                 InlineKeyboardButton(
@@ -6056,6 +6940,14 @@ async def rider_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"✅ ပစ္စည်း ရောက်ပါပြီရှင့် — {order_no}။ "
                 "Safe Deli ကို သုံးစွဲပေးလို့ ကျေးဇူးတင်ပါတယ်ရှင့်။ 🙏",
             )
+            try:
+                _thanks = DELIVERED_THANKS_TEXT.get(
+                    get_user_lang(customer_chat_id) or DEFAULT_LANG
+                ) or DELIVERED_THANKS_TEXT.get(DEFAULT_LANG)
+                if _thanks:
+                    await _tell_chat(context, customer_chat_id, _thanks)
+            except Exception:
+                pass
             await q.message.reply_text(
                 "✅ ပို့ပြီးပါပြီ။ ကျေးဇူးတင်ပါတယ်ရှင့်။ 🙏"
             )
@@ -7783,6 +8675,21 @@ async def forward_registrant_message(update: Update, context: ContextTypes.DEFAU
             await msg.reply_text(reply)
     except Exception:
         pass
+async def _set_menu_button(app):
+    """One-tap Mini App entry (point 1): the Telegram menu button opens
+    Safe Deli directly. A failure here must never block polling."""
+    try:
+        from telegram import MenuButtonWebApp
+        await app.bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="🛒 Safe Deli", web_app=WebAppInfo(url=MINI_APP_URL)
+            )
+        )
+    except Exception:
+        logger.exception("menu button: set failed")
+
+
+
 def build_app():
     persistence = PicklePersistence(filepath=os.path.join(BASE_DIR, "bot_state.pickle"))
     # Longer timeouts: the bot talks to Telegram through a proxy and
@@ -7808,6 +8715,7 @@ def build_app():
         .token(BOT_TOKEN)
         .persistence(persistence)
         .request(request)
+        .post_init(_set_menu_button)
         .build()
     )
 
@@ -7886,7 +8794,8 @@ def build_app():
     app.add_handler(CommandHandler("reply", reply_customer))
     app.add_handler(CommandHandler("cancelreply", cancel_customer_reply))
     app.add_handler(CallbackQueryHandler(begin_customer_reply, pattern=r"^cust_reply:-?\d+$"))
-    app.add_handler(CallbackQueryHandler(shop_order_decision, pattern=r"^shop_(ok|no):SD-\d{8}-\d{3}$"))
+    app.add_handler(CallbackQueryHandler(shop_order_decision, pattern=r"^shop_(ok|no|wait):SD-\d{8}-\d{3}$"))
+    app.add_handler(CallbackQueryHandler(shop_order_ready, pattern=r"^shop_ready:SD-\d{8}-\d{3}$"))
     app.add_handler(CallbackQueryHandler(night_order_decision, pattern=r"^night_(ok|cancel):SD-\d{8}-\d{3}$"))
     app.add_handler(CallbackQueryHandler(fee_decision, pattern=r"^fee_(ok|no):SD-\d{8}-\d{3}$"))
     app.add_handler(MessageHandler(

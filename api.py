@@ -2,6 +2,7 @@
 """Safe Deli minimal WSGI API. Standard-library only; no production deployment implied."""
 from __future__ import annotations
 import base64, csv, hashlib, io, json, logging, math, os, re, secrets, sqlite3, hmac, time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -50,10 +51,12 @@ SHOP_CLOSED_FILE = Path(os.environ.get("SAFEDELI_SHOP_CLOSED_FILE", str(ROOT / "
 #   operations — delivery/operations (2026-11-12, unified dashboard):
 #             order verification, rider assignment, delivery status changes,
 #             plus reads. No ledger, settings, admin users, or approve/reject.
-#   merchant — shop owner (2026-11-12, unified dashboard): only their own
-#             linked shop (admin_users.shop_id), its products, orders,
-#             customers and payouts. Every merchant endpoint scopes by the
-#             session's shop_id, never by request data.
+#   merchant — shop owner (2026-11-12, unified dashboard): only shops
+#             linked to their account (admin_users.shop_id = primary
+#             shop, plus merchant_shops links since v19.70). The
+#             selected shop lives on the session row and is re-validated
+#             on every request; every merchant endpoint scopes by the
+#             session's selected shop, never by request data.
 # The legacy single bearer token (SAFEDELI_ADMIN_TOKEN) keeps working and is
 # treated as owner: it is the bootstrap credential. Create the first admin
 # user with it, then the token may be removed — sessions keep working as
@@ -234,6 +237,25 @@ def _audit(con, actor_id, action, entity_type, entity_id, details=None):
          json.dumps(details or {}, ensure_ascii=False), utc_now()))
 
 
+def _log_error(error_type, message, order_no=None):
+    """Append one row to error_log (the dashboard Errors view + the
+    bot's error-alert job read it). Best-effort only — never raises
+    into the request. message must be a fixed string, never user
+    data. Caps the table at the latest 500 rows."""
+    try:
+        with connect() as con:
+            con.execute("CREATE TABLE IF NOT EXISTS error_log (" 
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, " 
+                        "message TEXT NOT NULL, order_no TEXT, " 
+                        "alerted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)")
+            con.execute("INSERT INTO error_log(type,message,order_no,created_at) VALUES(?,?,?,?)",
+                        (error_type, message[:500], order_no, utc_now()))
+            con.execute("DELETE FROM error_log WHERE id NOT IN "
+                        "(SELECT id FROM error_log ORDER BY id DESC LIMIT 500)")
+    except Exception:
+        pass
+
+
 def _is_valid_time(value):
     return isinstance(value, str) and bool(_TIME_RE.fullmatch(value))
 
@@ -330,7 +352,7 @@ def _shop_media_list(value):
 _MEDIA_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 _MEDIA_VIDEO_MAX_BYTES = 100 * 1024 * 1024
 _MEDIA_SLACK = 64 * 1024  # multipart overhead above the file itself
-_MEDIA_KINDS = {"shop": "image", "interior": "image", "menu": "image", "video": "video", "product": "image", "receipt": "image"}
+_MEDIA_KINDS = {"shop": "image", "interior": "image", "menu": "image", "video": "video", "product": "image", "receipt": "image", "promo": "image"}
 
 # Home dishes (2026-11-18, Min: the 21 home-page dishes must be
 # manageable from the dashboard, plus as many more as he likes).
@@ -341,12 +363,211 @@ _HOME_DISH_CATEGORIES = {"breakfast", "lunch", "snacks", "rice", "noodles", "bbq
 _HOME_DISH_GLYPHS = {"noodle", "salad", "soup", "grill", "fried", "pizza", "burger", "sushi", "hotpot", "seafood", "dumpling", "bao", "boba", "coffee", "juice", "cake", "icecream", "bowl"}
 
 
+def _parse_dish_options(raw):
+    """Parse stored dish-options JSON. Returns the list, or None when
+    empty/invalid (an invalid stored value never breaks the menu)."""
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(val, list) or not val:
+        return None
+    return val
+
+
+def _clean_dish_options(value):
+    """Validate dish option groups. Returns (canonical_json_or_None, error).
+    None/[] clears options. Shape: [{"group": str, "required": bool,
+    "multi": bool, "min": int, "max": int, "step": str (optional label
+    grouping this group into a step on the Mini App sheet),
+    "choices": [{"name": str, "price": number}]}] -- exactly what the
+    Mini App option sheet reads (v19.46 single-pick, v19.91 multi-pick).
+    Single-pick groups (multi false) take exactly one choice; multi groups
+    take between min and max choices. Old rows without multi/min/max are
+    read as single-pick by the app; the canonical form always carries them."""
+    if value is None:
+        return None, None
+    if not isinstance(value, list):
+        return None, "options must be a list of groups"
+    if len(value) == 0:
+        return None, None
+    if len(value) > 12:
+        return None, "at most 12 option groups"
+    cleaned = []
+    for g in value:
+        if not isinstance(g, dict):
+            return None, "each option group must be an object"
+        label = str(g.get("group") or "").strip()
+        if not label or len(label) > 40:
+            return None, "each option group needs a name (at most 40 characters)"
+        required = g.get("required", True)
+        if not isinstance(required, bool):
+            return None, "option group 'required' must be true or false"
+        multi = g.get("multi", False)
+        if not isinstance(multi, bool):
+            return None, "option group 'multi' must be true or false"
+        step = g.get("step", "")
+        if not isinstance(step, str):
+            return None, "option group 'step' must be text"
+        step = step.strip()
+        if len(step) > 40:
+            return None, "option group 'step' must be at most 40 characters"
+        choices = g.get("choices")
+        if not isinstance(choices, list) or not choices or len(choices) > 20:
+            return None, "each option group needs 1 to 20 choices"
+        cc = []
+        for c in choices:
+            if not isinstance(c, dict):
+                return None, "each option choice must be an object"
+            name = str(c.get("name") or "").strip()
+            if not name or len(name) > 80:
+                return None, "each option choice needs a name (at most 80 characters)"
+            price = c.get("price", 0)
+            if (isinstance(price, bool) or not isinstance(price, (int, float))
+                    or not math.isfinite(price) or price < 0 or price > 100000):
+                return None, "option choice price must be a non-negative number"
+            cc.append({"name": name, "price": float(price)})
+        n = len(cc)
+        if multi:
+            mn = g.get("min", 1 if required else 0)
+            mx = g.get("max", n)
+            if (isinstance(mn, bool) or not isinstance(mn, int)
+                    or isinstance(mx, bool) or not isinstance(mx, int)):
+                return None, "option group 'min'/'max' must be whole numbers"
+            if mn < 0 or mx < mn or mx > n:
+                return None, "option group 'min'/'max' must be within 0 and the number of choices"
+        else:
+            mn, mx = (1 if required else 0), 1
+        cleaned.append({"group": label, "required": required, "multi": multi,
+                        "min": mn, "max": mx, "step": step, "choices": cc})
+    return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")), None
+
+
+
+def _add_missing_home_dish_columns(con):
+    """Add the home_dishes options + shop_id columns when missing
+    (migrations 016/017). Additive only; existing rows keep NULL
+    (no options, no shop link)."""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "home_dishes" not in tables:
+        return
+    cols = {r[1] for r in con.execute("PRAGMA table_info(home_dishes)")}
+    if "options" not in cols:
+        con.execute("ALTER TABLE home_dishes ADD COLUMN options TEXT")
+    if "shop_id" not in cols:
+        con.execute("ALTER TABLE home_dishes ADD COLUMN shop_id INTEGER")
+
+
 def _home_dish_row(r):
     return {"id": r["id"], "name": r["name"], "description": r["description"],
             "price": r["price"], "currency": r["currency"], "image_url": r["image_url"],
             "category": r["category"], "glyph": r["glyph"], "unit": r["unit"],
             "sort_order": r["sort_order"], "is_available": bool(r["is_available"]),
+            "created_at": r["created_at"], "updated_at": r["updated_at"],
+            "options": _parse_dish_options(r["options"]) if "options" in r.keys() else None,
+            "shop_id": r["shop_id"] if "shop_id" in r.keys() else None}
+
+
+_PROMO_BANNER_COLUMNS = ("id,shop_id,image_url,dish_id,dish_name,"
+                         "sort_order,is_active,created_at,updated_at")
+
+
+def _ensure_shop_promo_banners(con):
+    """Create the promo-banners table when missing (idempotent). The
+    shared DDL string also creates it at startup; this keeps a handler
+    self-sufficient on a DB that predates it."""
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS shop_promo_banners ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " shop_id INTEGER NOT NULL REFERENCES shops(id),"
+        " image_url TEXT NOT NULL, dish_id INTEGER, dish_name TEXT NOT NULL,"
+        " sort_order INTEGER NOT NULL DEFAULT 0,"
+        " is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),"
+        " created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_shop_promo_banners_shop"
+        " ON shop_promo_banners(shop_id, sort_order, id)")
+
+
+def _promo_banner_row(r):
+    return {"id": r["id"], "shop_id": r["shop_id"], "image_url": r["image_url"],
+            "dish_id": r["dish_id"], "dish_name": r["dish_name"],
+            "sort_order": r["sort_order"], "is_active": bool(r["is_active"]),
             "created_at": r["created_at"], "updated_at": r["updated_at"]}
+
+
+def _promo_dish_ok(con, shop_id, dish_id):
+    """A linked dish must be one of the shop's own home_dishes rows.
+    When the home_dishes table predates the shop link, an id match
+    alone is enough; when the table is absent entirely, nothing can
+    be checked and the id is stored as-is."""
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "home_dishes" not in tables:
+        return True
+    cols = {r[1] for r in con.execute("PRAGMA table_info(home_dishes)")}
+    if "shop_id" in cols:
+        row = con.execute(
+            "SELECT id FROM home_dishes WHERE id=? AND shop_id=?",
+            (dish_id, shop_id)).fetchone()
+    else:
+        row = con.execute(
+            "SELECT id FROM home_dishes WHERE id=?", (dish_id,)).fetchone()
+    return row is not None
+
+
+def _clean_promo_banner_fields(data, is_new):
+    """Validate a banner create/update body. Updates are partial: only
+    keys present in the body are returned. Returns (fields, error)."""
+    if not isinstance(data, dict):
+        return None, "Request body must be a JSON object"
+    fields = {}
+    if "image_url" in data:
+        if not _is_https_url(data["image_url"]):
+            return None, "image_url must be a valid HTTPS URL"
+        fields["image_url"] = data["image_url"]
+    elif is_new:
+        return None, "image_url is required"
+    if "dish_name" in data:
+        name = data["dish_name"]
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+            return None, "dish_name must be 1-120 characters"
+        fields["dish_name"] = name.strip()
+    elif is_new:
+        return None, "dish_name is required"
+    if "dish_id" in data:
+        if data["dish_id"] is None:
+            fields["dish_id"] = None
+        elif isinstance(data["dish_id"], bool) or not isinstance(data["dish_id"], int) or data["dish_id"] < 1:
+            return None, "dish_id must be a positive integer"
+        else:
+            fields["dish_id"] = data["dish_id"]
+    if "sort_order" in data:
+        if isinstance(data["sort_order"], bool) or not isinstance(data["sort_order"], int):
+            return None, "sort_order must be an integer"
+        fields["sort_order"] = data["sort_order"]
+    if "is_active" in data:
+        v = data["is_active"]
+        if isinstance(v, bool):
+            fields["is_active"] = 1 if v else 0
+        elif isinstance(v, int) and v in (0, 1):
+            fields["is_active"] = v
+        else:
+            return None, "is_active must be true or false"
+    if is_new and "is_active" not in fields:
+        fields["is_active"] = 1
+    return fields, None
+
+
+def _dish_shop_ok(con, shop_id):
+    """A dish may only link to an approved shop (active + verified),
+    mirroring the product / merchant-account rule."""
+    row = con.execute(
+        "SELECT id FROM shops WHERE id=? AND status='active' AND verified=1",
+        (shop_id,)).fetchone()
+    return row is not None
 
 
 def _clean_home_dish_fields(data, is_new):
@@ -419,6 +640,19 @@ def _clean_home_dish_fields(data, is_new):
         if not isinstance(available, bool):
             return None, "is_available must be true or false"
         fields["is_available"] = 1 if available else 0
+    if "options" in data:
+        cleaned, err = _clean_dish_options(data.get("options"))
+        if err is not None:
+            return None, err
+        fields["options"] = cleaned
+    if "shop_id" in data:
+        shop_id = data.get("shop_id")
+        if shop_id is None:
+            fields["shop_id"] = None
+        elif isinstance(shop_id, bool) or not isinstance(shop_id, int) or shop_id < 1:
+            return None, "shop_id must be a shop id or null"
+        else:
+            fields["shop_id"] = shop_id
     return fields, None
 _MEDIA_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(jpg|jpeg|png|webp|mp4|webm|mov)$")
 _MEDIA_CONTENT_TYPES = {
@@ -868,7 +1102,7 @@ def _validate_shop_body(data, types, is_new):
         return None, "Request body must be an object"
     allowed = {"name", "category", "address", "phone", "latitude", "longitude",
                "status", "is_open", "area", "photo_url",
-               "maps_url", "video_url", "photo_urls", "interior_photo_urls", "menu_url"}
+               "maps_url", "video_url", "logo_url", "photo_urls", "interior_photo_urls", "menu_url"}
     unknown = sorted(set(data) - allowed)
     if unknown:
         return None, "Unknown shop key: " + ", ".join(unknown)
@@ -956,6 +1190,19 @@ def _validate_shop_body(data, types, is_new):
                                       or not _is_https_url(video_url)):
             return None, "video_url must be a valid HTTPS URL or null"
         cleaned["video_url"] = video_url
+    if "logo_url" in data:
+        # Optional shop profile logo. Null/blank clears it; a real URL
+        # must be HTTPS. The dashboard upload (POST /api/admin/media,
+        # kind=shop, or POST /api/merchant/shop-logo) stores the image
+        # and returns this URL.
+        logo_url = data["logo_url"]
+        if isinstance(logo_url, str) and not logo_url.strip():
+            logo_url = None
+        if logo_url is not None and (not isinstance(logo_url, str)
+                                     or len(logo_url) > 2048
+                                     or not _is_https_url(logo_url)):
+            return None, "logo_url must be a valid HTTPS URL or null"
+        cleaned["logo_url"] = logo_url
     if "menu_url" in data:
         # Optional menu photo/page link. The dashboard upload (POST
         # /api/admin/media, kind=menu) stores the menu photo and
@@ -1363,11 +1610,16 @@ DELIVERY_NEXT = {
 # 'new'/'shop_confirmed'/'shop_rejected'). A status change is made by
 # the owner or operations through POST /api/admin/orders/{id}/status;
 # every change writes an order_status_events row and an audit row.
-ORDER_STATUSES = ("pending", "confirmed", "preparing", "delivering",
+# "waiting" (Min 2026-11-24): a held order. The owner pressed Wait
+# in the dashboard, or the shop pressed Wait on its bot card. Not
+# terminal: waiting -> confirmed / cancelled. Never counted as
+# pending, so the dashboard repeat alarm stops while held.
+ORDER_STATUSES = ("pending", "waiting", "confirmed", "preparing", "delivering",
                   "delivered", "cancelled")
 ORDER_TERMINAL = ("delivered", "cancelled")
 ORDER_NEXT = {
-    "pending": ("confirmed", "cancelled"),
+    "pending": ("waiting", "confirmed", "cancelled"),
+    "waiting": ("confirmed", "cancelled"),
     "confirmed": ("preparing", "cancelled"),
     "preparing": ("delivering", "cancelled"),
     "delivering": ("delivered", "cancelled"),
@@ -1593,41 +1845,372 @@ def _admin_auth_available():
         return False
 
 
-def _merchant_shop_active(con, user_id):
-    """True when the merchant's linked shop exists, is active and verified.
-    A merchant login with no shop, or a suspended/unverified shop, is not
-    usable. Fail closed (False) on any schema surprise."""
+
+def _items_json_total(text):
+    """Items total from an order's items_json (Mini App structured items).
+
+    Each entry contributes price * qty when both are sane; malformed
+    entries and unparseable JSON contribute 0. Display/aggregation
+    only — prices here are never trusted for charging.
+    """
+    try:
+        items = json.loads(text)
+    except (TypeError, ValueError):
+        return 0.0
+    if not isinstance(items, list):
+        return 0.0
+    total = 0.0
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        price = entry.get("price")
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            continue
+        try:
+            qty = int(entry.get("qty"))
+        except (TypeError, ValueError):
+            continue
+        if qty < 1 or price < 0:
+            continue
+        total += float(price) * qty
+    return round(total, 2)
+
+
+def _merchant_range_totals(con, shop_id, shop_name, date_from, date_to, has_test):
+    """Range totals + analytics for one merchant shop (audit 2026-11-24).
+
+    Sales = items only: order_items.line_total where the order was
+    built from products, else the items_json sum. The delivery fee is
+    NEVER included. Earnings = sales (commission is 0%). Settled =
+    confirmed merchant_settlement ledger rows in the range. Unsettled
+    = earnings - settled. Customers are counted by sender_phone over
+    the shop's own non-test orders; a phone is "new" when its first
+    order falls inside the range, and a "confirmed buyer" when it has
+    an order at confirmed stage or further inside the range. Visitors
+    are order-customers only — nothing tracks page visits.
+    """
+    test_clause = " AND COALESCE(is_test,0)=0" if has_test else ""
+    # v19.73: bot orders arrive with shop_id NULL and only the shop
+    # NAME in orders.shop; match those by exact shop name too.
+    where = ("(shop_id=? OR (shop_id IS NULL AND shop=?)) AND substr(created_at,1,10)>=? AND substr(created_at,1,10)<=?" + test_clause)
+    params = [shop_id, shop_name, date_from, date_to]
+    orders_in_range = con.execute(
+        "SELECT COUNT(*) FROM orders WHERE " + where, params).fetchone()[0]
+    # Items built from products (order_items rows win for that order).
+    # Cancelled orders never count as sales.
+    not_cancelled = " AND COALESCE(o.order_status,'pending')<>'cancelled'"
+    items_sum = con.execute(
+        "SELECT COALESCE(SUM(oi.line_total),0) FROM order_items oi"
+        " JOIN orders o ON o.id = oi.order_id WHERE (o.shop_id=? OR (o.shop_id IS NULL AND o.shop=?)) AND"
+        " substr(o.created_at,1,10)>=? AND substr(o.created_at,1,10)<=?" + test_clause + not_cancelled,
+        params).fetchone()[0] or 0.0
+    # API orders without order_items rows: fall back to items_json.
+    cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
+    json_sum = 0.0
+    if "items_json" in cols:
+        for row in con.execute(
+                "SELECT o.items_json FROM orders o WHERE " + where +
+                " AND COALESCE(o.order_status,'pending')<>'cancelled'"
+                " AND NOT EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id=o.id)",
+                params).fetchall():
+            json_sum += _items_json_total(row["items_json"])
+    sales = round(float(items_sum) + json_sum, 2)
+    settled = con.execute(
+        "SELECT COALESCE(SUM(amount),0) FROM financial_ledger"
+        " WHERE shop_id=? AND entry_type='merchant_settlement' AND status='confirmed'"
+        " AND substr(created_at,1,10)>=? AND substr(created_at,1,10)<=?",
+        (shop_id, date_from, date_to)).fetchone()[0] or 0.0
+    settled = round(float(settled), 2)
+    hint = con.execute(
+        "SELECT currency FROM financial_ledger WHERE shop_id=?"
+        " ORDER BY created_at DESC,id DESC LIMIT 1", (shop_id,)).fetchone()
+    phones = [r[0] for r in con.execute(
+        "SELECT DISTINCT sender_phone FROM orders WHERE " + where +
+        " AND sender_phone IS NOT NULL AND TRIM(sender_phone)<>''",
+        params).fetchall()]
+    total_customers = len(phones)
+    new_customers = 0
+    confirmed_buyers = 0
+    if phones:
+        firsts = {r[0]: r[1] for r in con.execute(
+            "SELECT sender_phone, MIN(substr(created_at,1,10)) FROM orders"
+            " WHERE (shop_id=? OR (shop_id IS NULL AND shop=?))" + test_clause +
+            " AND sender_phone IS NOT NULL AND TRIM(sender_phone)<>''"
+            " GROUP BY sender_phone", [shop_id, shop_name]).fetchall()}
+        new_customers = sum(
+            1 for p in phones if date_from <= (firsts.get(p) or "") <= date_to)
+        buyers = {r[0] for r in con.execute(
+            "SELECT DISTINCT sender_phone FROM orders WHERE " + where +
+            " AND COALESCE(order_status,'pending') IN"
+            " ('confirmed','preparing','delivering','delivered')"
+            " AND sender_phone IS NOT NULL AND TRIM(sender_phone)<>''",
+            params).fetchall()}
+        confirmed_buyers = len(buyers)
+    buyer_rate = round(100.0 * confirmed_buyers / total_customers, 1) if total_customers else 0.0
+    cancelled = con.execute(
+        "SELECT order_no,customer_name,sender_phone,created_at FROM orders WHERE " + where +
+        " AND COALESCE(order_status,'pending')='cancelled'"
+        " ORDER BY created_at DESC,id DESC LIMIT 50", params).fetchall()
+    return {
+        "orders_in_range": orders_in_range,
+        "sales_total": sales,
+        "earnings_total": sales,
+        "settled_total": settled,
+        "unsettled_total": round(sales - settled, 2),
+        "sales_currency": hint["currency"] if hint else None,
+        "analytics": {
+            "total_customers": total_customers,
+            "new_customers": new_customers,
+            "confirmed_buyers": confirmed_buyers,
+            "buyer_rate_percent": buyer_rate,
+            "visitors": total_customers,
+        },
+        "cancelled_orders": [
+            {"order_no": r["order_no"], "customer_name": r["customer_name"],
+             "phone": r["sender_phone"], "created_at": r["created_at"],
+             "reason": None} for r in cancelled],
+    }
+
+
+def _items_json_lines(text):
+    """Per-line (name, qty, price-or-None) records from items_json.
+
+    Mirrors _sanitize_items_structured: entries without a name or
+    with qty < 1 are dropped; a non-numeric or negative price becomes
+    None (the line still counts its quantity, but never an amount).
+    Display/aggregation only — prices here are never trusted for
+    charging.
+    """
+    try:
+        items = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    lines = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name") or entry.get("name_my")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        try:
+            qty = int(entry.get("qty"))
+        except (TypeError, ValueError):
+            continue
+        if qty < 1:
+            continue
+        price = entry.get("price")
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or price < 0:
+            price = None
+        else:
+            price = round(float(price), 2)
+        lines.append((name.strip()[:120], qty, price))
+    return lines
+
+
+def _merchant_item_sales(con, shop_id, shop_name, date_from, date_to, has_test):
+    """Per-item sales for one merchant shop over a date range (v19.69).
+
+    order_items rows win for their order; orders without order_items
+    rows fall back to items_json (the _merchant_range_totals pattern).
+    Cancelled and test orders never count; the delivery fee is never
+    included (it is not an item). An item with any null-price
+    items_json line has amount None (its quantity still counts);
+    amounts_indicative is true when any amount came from items_json,
+    whose prices are display-only. Items are sorted by qty desc
+    (name asc on ties). The totals amount is None when any item
+    amount is None, else the sum of the item amounts; totals.orders
+    counts only orders that contributed at least one item line.
+    Currency follows the existing ledger-hint pattern (latest
+    financial_ledger row for the shop), else the shop's product
+    currency, else THB (the products/home_dishes DDL default).
+    """
+    by_name = {}
+    order_ids = set()
+
+    def _add(name, qty, amount, has_null, order_id, from_json):
+        slot = by_name.setdefault(
+            name, {"qty": 0, "amount": 0.0, "has_null": False,
+                   "orders": set(), "from_json": False})
+        slot["qty"] += qty
+        if has_null:
+            slot["has_null"] = True
+        elif amount is not None:
+            slot["amount"] += amount
+        if from_json and amount is not None:
+            slot["from_json"] = True
+        slot["orders"].add(order_id)
+        order_ids.add(order_id)
+
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    params = [shop_id, shop_name, date_from, date_to]
+    test_clause = " AND COALESCE(o.is_test,0)=0" if has_test else ""
+    not_cancelled = " AND COALESCE(o.order_status,'pending')<>'cancelled'"
+    date_clause = ("(o.shop_id=? OR (o.shop_id IS NULL AND o.shop=?)) AND substr(o.created_at,1,10)>=?"
+                   " AND substr(o.created_at,1,10)<=?")
+    if "order_items" in tables:
+        for row in con.execute(
+                "SELECT oi.product_name_snapshot, oi.quantity, oi.line_total,"
+                " oi.order_id FROM order_items oi JOIN orders o"
+                " ON o.id = oi.order_id WHERE " + date_clause + test_clause + not_cancelled,
+                params).fetchall():
+            name = row["product_name_snapshot"]
+            if not isinstance(name, str) or not name.strip():
+                continue
+            _add(name.strip()[:120], int(row["quantity"]),
+                 float(row["line_total"]), False, row["order_id"], False)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
+    if "items_json" in cols:
+        fallback_where = date_clause + test_clause + not_cancelled
+        if "order_items" in tables:
+            fallback_where += (" AND NOT EXISTS (SELECT 1 FROM order_items oi"
+                               " WHERE oi.order_id=o.id)")
+        for row in con.execute(
+                "SELECT o.id, o.items_json FROM orders o WHERE " + fallback_where,
+                params).fetchall():
+            for name, qty, price in _items_json_lines(row["items_json"]):
+                _add(name, qty, price, price is None, row["id"], True)
+    items = []
+    any_null = False
+    amounts_indicative = False
+    for name, slot in by_name.items():
+        if slot["has_null"]:
+            amount = None
+            any_null = True
+        else:
+            amount = round(slot["amount"], 2)
+        if slot["from_json"]:
+            amounts_indicative = True
+        items.append({"name": name, "qty": slot["qty"], "amount": amount,
+                      "orders": len(slot["orders"])})
+    items.sort(key=lambda it: (-it["qty"], it["name"]))
+    total_amount = None if any_null else round(
+        sum(it["amount"] for it in items), 2)
+    currency = None
+    try:
+        hint = con.execute(
+            "SELECT currency FROM financial_ledger WHERE shop_id=?"
+            " ORDER BY created_at DESC,id DESC LIMIT 1", (shop_id,)).fetchone()
+        currency = hint["currency"] if hint else None
+    except sqlite3.Error:
+        currency = None
+    if not currency:
+        try:
+            prow = con.execute(
+                "SELECT currency FROM products WHERE shop_id=?"
+                " AND currency IS NOT NULL ORDER BY id LIMIT 1",
+                (shop_id,)).fetchone()
+            currency = prow["currency"] if prow else None
+        except sqlite3.Error:
+            currency = None
+    return {
+        "items": items,
+        "totals": {"qty": sum(it["qty"] for it in items),
+                   "amount": total_amount,
+                   "orders": len(order_ids)},
+        "amounts_indicative": amounts_indicative,
+        "currency": currency or "THB",
+    }
+
+def _owned_shop_ids(con, user_id):
+    """Shop ids owned by a merchant: the primary admin_users.shop_id
+    plus merchant_shops links (migration 018). Tolerates a database
+    that predates migration 018 (no mapping table) by returning the
+    primary link only. Returns a set, possibly empty. Never raises."""
+    owned = set()
     try:
         cols = {r[1] for r in con.execute("PRAGMA table_info(admin_users)")}
-        if "shop_id" not in cols:
+        if "shop_id" in cols:
+            row = con.execute("SELECT shop_id FROM admin_users WHERE id=?", (user_id,)).fetchone()
+            if row and row["shop_id"] is not None:
+                owned.add(row["shop_id"])
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "merchant_shops" in tables:
+            for r in con.execute("SELECT shop_id FROM merchant_shops WHERE admin_user_id=?", (user_id,)).fetchall():
+                if r["shop_id"] is not None:
+                    owned.add(r["shop_id"])
+    except sqlite3.Error:
+        pass
+    return owned
+
+
+def _ensure_merchant_shops(con):
+    """Create the multi-shop mapping table and the session selection
+    column when a database predates migration 018 (same additive,
+    idempotent pattern as _add_missing_home_dish_columns). Lets the
+    switch/link endpoints self-heal instead of failing on an
+    un-migrated database; the migration itself still owns backfill."""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "merchant_shops" not in tables:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS merchant_shops ("
+            "  admin_user_id INTEGER NOT NULL REFERENCES admin_users(id),"
+            "  shop_id INTEGER NOT NULL REFERENCES shops(id),"
+            "  created_at TEXT NOT NULL,"
+            "  PRIMARY KEY (admin_user_id, shop_id))")
+    if "admin_sessions" in tables:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(admin_sessions)")}
+        if "selected_shop_id" not in cols:
+            con.execute("ALTER TABLE admin_sessions ADD COLUMN selected_shop_id INTEGER REFERENCES shops(id)")
+
+
+def _merchant_shop_active(con, user_id):
+    """True when the merchant owns at least one shop that exists, is
+    active and verified (v19.70: any owned shop counts, not just the
+    selected one — a suspended selected shop must not lock the
+    merchant out of their healthy shops; per-shop usability is
+    enforced per request by _caller_shop_id). Fail closed (False)
+    on any schema surprise."""
+    try:
+        owned = _owned_shop_ids(con, user_id)
+        if not owned:
             return False
+        placeholders = ",".join("?" for _ in owned)
         row = con.execute(
-            "SELECT u.shop_id, s.status, s.verified FROM admin_users u"
-            " LEFT JOIN shops s ON s.id = u.shop_id WHERE u.id = ?",
-            (user_id,)).fetchone()
-        return (row is not None and row["shop_id"] is not None
-                and row["status"] == "active" and row["verified"] == 1)
+            "SELECT COUNT(*) AS n FROM shops WHERE id IN (" + placeholders + ")"
+            " AND status='active' AND verified=1", tuple(owned)).fetchone()
+        return row is not None and row["n"] > 0
     except sqlite3.Error:
         return False
 
 
 def _caller_shop_id(con, auth):
-    """The caller's linked shop id for merchant sessions, else None.
-    The value comes from the session's admin_users row — never from the
-    request body, query string, or URL, so a crafted shop_id cannot
-    reach another shop's data."""
-    role, _username, user_id = auth
+    """The merchant's EFFECTIVE shop id for this request, else None.
+    The session row's selected shop (NULL = primary link) is honoured
+    only when the shop is owned by this merchant AND exists, active
+    and verified — re-validated from the database on every call.
+    Anything else fails closed to None (every call site turns that
+    into 403). The value never comes from request data, so a crafted
+    shop_id cannot reach another shop's data."""
+    role, _username, user_id, selected = auth
     if role != "merchant" or user_id is None:
         return None
     try:
-        row = con.execute("SELECT shop_id FROM admin_users WHERE id=?", (user_id,)).fetchone()
+        owned = _owned_shop_ids(con, user_id)
+        if not owned:
+            return None
+        if selected is not None:
+            candidate = selected
+        else:
+            row = con.execute("SELECT shop_id FROM admin_users WHERE id=?", (user_id,)).fetchone()
+            candidate = row["shop_id"] if row else None
+        if candidate is None or candidate not in owned:
+            return None
+        shop = con.execute("SELECT status, verified FROM shops WHERE id=?", (candidate,)).fetchone()
+        if not shop or shop["status"] != "active" or shop["verified"] != 1:
+            return None
+        return candidate
     except sqlite3.Error:
         return None
-    return row["shop_id"] if row else None
 
 
 def authenticate(environ):
-    """Resolve a Bearer credential to (role, username, user_id) or None.
+    """Resolve a Bearer credential to (role, username, user_id,
+    selected_shop_id) or None. selected_shop_id is the session row's
+    selection (None = primary shop); it is None for the legacy token
+    and for non-merchant roles.
 
     The legacy SAFEDELI_ADMIN_TOKEN is accepted as owner (bootstrap
     credential). Otherwise the token must be a live, unrevoked, unexpired
@@ -1639,12 +2222,11 @@ def authenticate(environ):
     if not token:
         return None
     if admin_token_is_configured() and hmac.compare_digest(token, ADMIN_TOKEN):
-        return ("owner", "legacy-admin-token", None)
+        return ("owner", "legacy-admin-token", None, None)
     try:
         with connect() as con:
             row = con.execute(
-                "SELECT s.admin_user_id, s.expires_at, s.revoked_at,"
-                " u.username, u.role, u.is_active"
+                "SELECT s.*, u.username, u.role, u.is_active"
                 " FROM admin_sessions s JOIN admin_users u ON u.id = s.admin_user_id"
                 " WHERE s.token_hash = ?", (_session_token_hash(token),)).fetchone()
             if row is None:
@@ -1661,9 +2243,10 @@ def authenticate(environ):
                 expires = expires.replace(tzinfo=timezone.utc)
             if expires <= datetime.now(timezone.utc):
                 return None
-            # A merchant session is valid only while their shop stays
-            # active and verified; suspending the shop locks the login
-            # out at the next request (no new login is issued either).
+            # A merchant session is valid while they own at least one
+            # active, verified shop (v19.70). Suspending one shop no
+            # longer locks the whole login out: the selected shop's
+            # usability is enforced per request by _caller_shop_id.
             if row["role"] == "merchant" and not _merchant_shop_active(con, row["admin_user_id"]):
                 return None
             try:
@@ -1671,14 +2254,16 @@ def authenticate(environ):
                             (utc_now(), _session_token_hash(token)))
             except sqlite3.Error:
                 pass
-            return (row["role"], row["username"], row["admin_user_id"])
+            selected = row["selected_shop_id"] if "selected_shop_id" in row.keys() else None
+            return (row["role"], row["username"], row["admin_user_id"], selected)
     except (FileNotFoundError, sqlite3.Error):
         return None
 
 
 def require_roles(environ, *roles):
-    """Return (role, username, user_id) when authenticated with an allowed
-    role, else None. Empty roles means any authenticated admin role."""
+    """Return (role, username, user_id, selected_shop_id) when
+    authenticated with an allowed role, else None. Empty roles means
+    any authenticated admin role."""
     auth = authenticate(environ)
     if auth is None:
         return None
@@ -1710,7 +2295,7 @@ CREATE TABLE IF NOT EXISTS shops (
   id INTEGER PRIMARY KEY AUTOINCREMENT, registration_id INTEGER, name TEXT NOT NULL,
   category TEXT NOT NULL, address TEXT, phone TEXT, latitude REAL, longitude REAL,
   photo_url TEXT, area TEXT,
-  maps_url TEXT, video_url TEXT, photo_urls TEXT, interior_photo_urls TEXT, menu_url TEXT,
+  maps_url TEXT, video_url TEXT, logo_url TEXT, photo_urls TEXT, interior_photo_urls TEXT, menu_url TEXT,
   menu_updated_at TEXT,
   verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1)),
   is_open INTEGER NOT NULL DEFAULT 0 CHECK(is_open IN (0,1)),
@@ -1734,7 +2319,7 @@ CREATE TABLE IF NOT EXISTS home_dishes (
   image_url TEXT, category TEXT NOT NULL, glyph TEXT NOT NULL DEFAULT 'bowl',
   unit TEXT NOT NULL DEFAULT '၁ ပွဲ', sort_order INTEGER NOT NULL DEFAULT 0,
   is_available INTEGER NOT NULL DEFAULT 1 CHECK(is_available IN (0,1)),
-  created_at TEXT NOT NULL, updated_at TEXT);
+  created_at TEXT NOT NULL, updated_at TEXT, options TEXT, shop_id INTEGER);
 CREATE TABLE IF NOT EXISTS order_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL, product_id INTEGER,
   product_name_snapshot TEXT NOT NULL, unit_price_snapshot REAL NOT NULL CHECK(unit_price_snapshot>=0),
@@ -1780,7 +2365,13 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, admin_user_id INTEGER NOT NULL,
   token_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL, revoked_at TEXT, last_seen_at TEXT,
+  selected_shop_id INTEGER REFERENCES shops(id),
   FOREIGN KEY (admin_user_id) REFERENCES admin_users(id));
+CREATE TABLE IF NOT EXISTS merchant_shops (
+  admin_user_id INTEGER NOT NULL REFERENCES admin_users(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (admin_user_id, shop_id));
 CREATE TABLE IF NOT EXISTS admin_report_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   admin_user_id INTEGER,
@@ -1822,6 +2413,18 @@ CREATE TRIGGER IF NOT EXISTS trg_financial_ledger_no_delete
 BEFORE DELETE ON financial_ledger BEGIN
   SELECT RAISE(ABORT, 'financial_ledger is append-only');
 END;
+CREATE TABLE IF NOT EXISTS shop_promo_banners (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  image_url TEXT NOT NULL,
+  dish_id INTEGER,
+  dish_name TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shop_promo_banners_shop ON shop_promo_banners(shop_id, sort_order, id);
 CREATE TABLE IF NOT EXISTS deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   order_id INTEGER NOT NULL,
@@ -1888,6 +2491,23 @@ def _add_missing_order_columns(con):
     cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
     for name, ddl in (("shop_id", "ALTER TABLE orders ADD COLUMN shop_id INTEGER"),
                       ("delivery_fee", "ALTER TABLE orders ADD COLUMN delivery_fee REAL"),
+                      # Fee-confirm (2026-11-20, v19.54): the delivery
+                      # fee Min types per order in the Dashboard + the
+                      # customer's accept/decline. fee_status: NULL
+                      # (not set) / 'pending' (waiting for the
+                      # customer) / 'accepted' / 'declined'.
+                      # fee_msg_sent: 0 pending, 2 sending, 1 sent.
+                      # fee_note: Min's short reason (optional),
+                      # shown to the customer with the fee.
+                      ("fee_status", "ALTER TABLE orders ADD COLUMN fee_status TEXT"),
+                      ("fee_msg_sent", "ALTER TABLE orders ADD COLUMN fee_msg_sent INTEGER NOT NULL DEFAULT 0"),
+                      ("fee_note", "ALTER TABLE orders ADD COLUMN fee_note TEXT"),
+                      # Shop-card flag (2026-11-20, v19.55): the bot's
+                      # phone-fee job marks it when the shop card is
+                      # sent for an accepted phone order (or when no
+                      # separate shop card is needed), so the job
+                      # never re-sends it.
+                      ("shop_card_sent", "ALTER TABLE orders ADD COLUMN shop_card_sent INTEGER NOT NULL DEFAULT 0"),
                       ("order_status", "ALTER TABLE orders ADD COLUMN order_status TEXT"),
                       # Test-order flag (2026-11-12, v11 follow-up): the
                       # bot stores 1 for owner test orders from sample
@@ -1912,7 +2532,16 @@ def _add_missing_order_columns(con):
                       ("receipt_photo_path", "ALTER TABLE orders ADD COLUMN receipt_photo_path TEXT"),
                       ("receipt_photo_at", "ALTER TABLE orders ADD COLUMN receipt_photo_at TEXT"),
                       ("receipt_photo_sent", "ALTER TABLE orders ADD COLUMN receipt_photo_sent INTEGER NOT NULL DEFAULT 0"),
-                      ("receipt_file_id", "ALTER TABLE orders ADD COLUMN receipt_file_id TEXT")):
+                      ("receipt_file_id", "ALTER TABLE orders ADD COLUMN receipt_file_id TEXT"),
+                      # Voucher + Telegram identity (2026-11-22, v19.59):
+                      # telegram_username stores the Telegram @username
+                      # from initData so Min can reach the customer.
+                      # items_json stores the Mini App's structured
+                      # items (name/qty/price) DISPLAY ONLY — never
+                      # used for money; settlement uses admin prices.
+                      # Both nullable; old rows keep NULL.
+                      ("telegram_username", "ALTER TABLE orders ADD COLUMN telegram_username TEXT"),
+                      ("items_json", "ALTER TABLE orders ADD COLUMN items_json TEXT")):
         if name not in cols:
             con.execute(ddl)
     con.execute(
@@ -1921,7 +2550,7 @@ def _add_missing_order_columns(con):
 
 
 def _apply_unified_migrations(con):
-    """Apply migrations 006-015 (unified dashboard, 2026-11-12). Idempotent:
+    """Apply migrations 006-019 (unified dashboard, 2026-11-12; 018 multi-shop, 2026-11-25; 019 shop logo, 2026-11-25). Idempotent:
     each step checks the current schema first, so running it on a fresh DB
     (already born correct via the DDL above) or an already-migrated DB only
     records the version. The 006 recreation is skipped when the CHECK
@@ -2061,6 +2690,82 @@ def _apply_unified_migrations(con):
         _add_missing_order_columns(con)
         con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
                     " VALUES (15, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+    if 16 not in versions:
+        # Dish options (2026-11-23, migration 016): options JSON on
+        # home_dishes, so the Mini App option sheet has data to show.
+        # A DB born with the column (fresh DDL) only records the version.
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "home_dishes" not in tables:
+            con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                        " VALUES (16, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+        else:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(home_dishes)")}
+            if "options" in cols:
+                con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                            " VALUES (16, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+            else:
+                _add_missing_home_dish_columns(con)
+                con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                            " VALUES (16, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+    if 17 not in versions:
+        # Dish shop link (2026-11-24, migration 017): shop_id on
+        # home_dishes, so a dish can belong to one shop and render on
+        # that shop's page in the Mini App. NULL = home menu (no shop).
+        # A DB born with the column (fresh DDL) only records the version.
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "home_dishes" not in tables:
+            con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                        " VALUES (17, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+        else:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(home_dishes)")}
+            if "shop_id" in cols:
+                con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                            " VALUES (17, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+            else:
+                _add_missing_home_dish_columns(con)
+                con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                            " VALUES (17, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+    if 18 not in versions:
+        # Multi-shop merchants (2026-11-25, migration 018): a merchant
+        # may own several shops. merchant_shops links accounts to shops
+        # (backfilled from the existing one-shop admin_users.shop_id, so
+        # current accounts keep working untouched), and the session row
+        # carries the selected shop (NULL = primary shop). Purely
+        # additive; old code ignores both objects.
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "admin_users" not in tables or "admin_sessions" not in tables:
+            con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                        " VALUES (18, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+        else:
+            _ensure_merchant_shops(con)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(admin_users)")}
+            if "shop_id" in cols:
+                con.execute(
+                    "INSERT OR IGNORE INTO merchant_shops(admin_user_id, shop_id, created_at)"
+                    " SELECT id, shop_id, strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM admin_users"
+                    " WHERE role='merchant' AND shop_id IS NOT NULL")
+            con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                        " VALUES (18, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+
+
+    if 19 not in versions:
+        # Shop profile logo (2026-11-25, migration 019): logo_url on
+        # shops, so a shop can show its own logo in the Mini App.
+        # A DB born with the column (fresh DDL) only records the
+        # version.
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "shops" not in tables:
+            con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                        " VALUES (19, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+        else:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(shops)")}
+            if "logo_url" in cols:
+                con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                            " VALUES (19, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
+            else:
+                con.execute("ALTER TABLE shops ADD COLUMN logo_url TEXT")
+                con.execute("INSERT OR IGNORE INTO schema_migrations(version, applied_at)"
+                            " VALUES (19, strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
 
 
 def initialize_database(db_path=None):
@@ -2182,6 +2887,8 @@ _PUBLIC_CORS_PATHS = frozenset({
     "/api/public/reviews", "/api/public/order-status",
     "/api/public/orders", "/api/public/order-receipt",
     "/api/public/popular-today", "/api/public/service-bookings",
+    "/api/route",
+    "/api/matrix",
 })
 
 # Public POST paths: the Mini App submits a review and (server-route,
@@ -2491,11 +3198,92 @@ def _pick_field_api(data, *keys):
     return None
 
 
-def _validate_public_order(data, user_id):
+def _sanitize_item_options(value):
+    """Sanitize one item's dish-option list for DISPLAY ONLY.
+
+    Returns a list of {"group", "choice", "price"} dicts, or None when
+    there are no usable options. Prices/options here are never trusted
+    for charging; the admin quotes prices afterwards. At most 10
+    options; group <= 60 chars; choice <= 120 chars; price >= 0
+    rounded to 2 decimals, or None when missing/invalid/negative/bool.
+    Non-dict entries and entries with an empty choice are dropped.
+    An absent, non-list, or empty value means no "options" key on the
+    item (the option-less output shape is unchanged from v19.77).
+    """
+    if not isinstance(value, list) or not value:
+        return None
+    options = []
+    for opt in value[:10]:
+        if not isinstance(opt, dict):
+            continue
+        choice = opt.get("choice")
+        choice = str(choice).strip() if isinstance(choice, str) else ""
+        if not choice:
+            continue
+        group = opt.get("group")
+        group = str(group).strip() if isinstance(group, str) else ""
+        price = opt.get("price")
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            price = None
+        elif price < 0:
+            price = None
+        else:
+            price = round(float(price), 2)
+        options.append({"group": group[:60], "choice": choice[:120], "price": price})
+    return options or None
+
+
+def _sanitize_items_structured(value):
+    """Sanitize the Mini App's items_structured list for DISPLAY ONLY
+    (the bot voucher). Returns a JSON string or None. Prices here are
+    never trusted for charging; the admin quotes prices afterwards.
+    Entries without a name or with qty < 1 are dropped; at most 100
+    items; names <= 120 chars; prices >= 0 or None. A per-item
+    "options" list, when present, is sanitized the same display-only
+    way (group <= 60 chars, choice <= 120 chars, price >= 0 or None,
+    at most 10 options) and kept under the "options" key; items
+    without usable options carry no "options" key."""
+    if not isinstance(value, list) or not value:
+        return None
+    items = []
+    for entry in value[:100]:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name_my") or entry.get("name")
+        name = str(name).strip() if isinstance(name, str) else ""
+        if not name:
+            continue
+        try:
+            qty = int(entry.get("qty"))
+        except (TypeError, ValueError):
+            continue
+        if qty < 1 or qty > 99:
+            continue
+        price = entry.get("price")
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            price = None
+        elif price < 0:
+            price = None
+        else:
+            price = round(float(price), 2)
+        unit = entry.get("unit")
+        unit = str(unit).strip()[:20] if isinstance(unit, str) else ""
+        item = {"name": name[:120], "qty": qty, "price": price, "unit": unit}
+        options = _sanitize_item_options(entry.get("options"))
+        if options is not None:
+            item["options"] = options
+        items.append(item)
+    if not items:
+        return None
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _validate_public_order(data, user_id, username=None):
     """Validate a Mini App order payload the same way bot.parse_mini_app_order
     does (same required fields, same phone rule, same UUID submission id).
     Returns (order_dict, None) or (None, error_message). No prices are ever
-    accepted — the admin quotes the item price + delivery fee afterwards.
+    accepted for charging — the admin quotes the item price + delivery fee
+    afterwards; items_structured prices are stored display-only for the receipt.
     is_test is trusted only from the owner (same rule as the bot)."""
     if not isinstance(data, dict):
         return None, "Order data is missing"
@@ -2534,10 +3322,13 @@ def _validate_public_order(data, user_id):
     idempotency_key = str(data.get("submission_id") or "").strip().lower()
     if not _UUID_RE.fullmatch(idempotency_key):
         return None, "Order reference is invalid"
-    is_owner = bool(OWNER_CHAT_ID) and str(user_id) == str(OWNER_CHAT_ID)
+    is_owner = user_id is not None and bool(OWNER_CHAT_ID) and str(user_id) == str(OWNER_CHAT_ID)
+    uname = str(username).strip().lstrip("@")[:64] if isinstance(username, str) else ""
     return {
         "customer_name": name,
-        "customer_chat_id": int(user_id),
+        "customer_chat_id": int(user_id) if user_id is not None else None,
+        "telegram_username": uname or None,
+        "items_json": _sanitize_items_structured(data.get("items_structured")),
         "sender_phone": phone,
         "pickup": pickup_stored,
         "dropoff": dropoff_stored,
@@ -2800,21 +3591,43 @@ def application(environ, start_response):
                 if auth[0] == "merchant":
                     with connect() as con:
                         merchant_shop = _caller_shop_id(con, auth)
+                        merchant_shop_name = None
+                        if merchant_shop is not None:
+                            _srow = con.execute("SELECT name FROM shops WHERE id=?", (merchant_shop,)).fetchone()
+                            merchant_shop_name = _srow["name"] if _srow else None
                     if merchant_shop is None:
                         return json_response(start_response, "403 Forbidden",
                                              {"error": "Merchant account is not linked to a shop"})
-                    clauses.append("shop_id=?"); params.append(merchant_shop)
+                    # v19.73: also match NULL-shop_id rows by exact shop name.
+                    clauses.append("(shop_id=? OR (shop_id IS NULL AND shop=?))")
+                    params.extend([merchant_shop, merchant_shop_name])
                 if search:
                     # Order lookup (Min 2026-11-19): order number OR the
                     # phone given at order time (sender_phone), partial
                     # match on either — plus the existing name/shop match.
                     clauses.append("(COALESCE(order_no,'') LIKE ? OR COALESCE(customer_name,'') LIKE ? OR COALESCE(shop,'') LIKE ? OR COALESCE(sender_phone,'') LIKE ?)")
                     params.extend([f"%{search}%"] * 4)
+                # Stage filter (2026-11-22, v19.59, points 6/20): the 4
+                # workflow stages as display labels over the stored
+                # statuses. A fee-accepted order still shows 'pending'
+                # until the dashboard moves it, so it counts as
+                # confirmed. Unknown values are ignored (no clause).
+                stage = (query.get("stage", [""])[0] or "").strip()
+                if stage == "new":
+                    clauses.append("(COALESCE(order_status,'pending') IN ('pending','waiting') AND COALESCE(fee_status,'')='')")
+                elif stage == "waiting":
+                    clauses.append("(COALESCE(order_status,'pending') IN ('pending','waiting') AND fee_status='pending')")
+                elif stage == "confirmed":
+                    clauses.append("(COALESCE(order_status,'pending') IN ('confirmed','preparing','delivering') OR (COALESCE(order_status,'pending') IN ('pending','waiting') AND fee_status='accepted'))")
+                elif stage == "delivered":
+                    clauses.append("COALESCE(order_status,'pending')='delivered'")
+                elif stage == "cancelled":
+                    clauses.append("COALESCE(order_status,'pending')='cancelled'")
                 where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
                 with connect() as con:
                     total = con.execute("SELECT COUNT(*) FROM orders" + where, params).fetchone()[0]
                     fee_total = con.execute("SELECT COALESCE(SUM(delivery_fee),0) FROM orders" + where, params).fetchone()[0]
-                    rows = con.execute("SELECT id,order_no,created_at,customer_name,sender_phone,shop,item,dropoff,source,order_status,delivery_fee,is_test FROM orders" + where + " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", (*params, limit, (page-1)*limit)).fetchall()
+                    rows = con.execute("SELECT id,order_no,created_at,customer_name,sender_phone,shop,item,dropoff,source,order_status,delivery_fee,fee_status,fee_note,is_test FROM orders" + where + " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", (*params, limit, (page-1)*limit)).fetchall()
                 return json_response(start_response, "200 OK", {"timezone": "Asia/Yangon", "page": page, "limit": limit,
                     "total": total, "fee_total": fee_total, "orders": [dict(r) for r in rows]})
             if search:
@@ -2885,7 +3698,7 @@ def application(environ, start_response):
             with connect() as con:
                 total = con.execute("SELECT COUNT(*) FROM shops s" + where, params).fetchone()[0]
                 rows = con.execute("""SELECT s.id,s.registration_id,s.name,s.category,s.address,s.phone,
-                    s.latitude,s.longitude,s.photo_url,s.area,s.maps_url,s.video_url,
+                    s.latitude,s.longitude,s.photo_url,s.area,s.maps_url,s.video_url,s.logo_url,
                     s.photo_urls,s.interior_photo_urls,s.menu_url,s.menu_updated_at,
                     s.verified,s.is_open,s.status,s.created_at,
                     (SELECT COUNT(*) FROM products p WHERE p.shop_id=s.id) AS products_total,
@@ -2917,6 +3730,144 @@ def application(environ, start_response):
                     shops.append(shop)
             return json_response(start_response, "200 OK", {"page": page, "limit": limit,
                 "total": total, "shops": shops})
+        # --- Bot-card routing check (v19.77, Phase 1b) ----------------
+        # Read-only: can the bot's shop card reach this shop's owner?
+        # Mirrors get_shop_owner_chat_id in the bot exactly (same name
+        # match, same status ranking with 'approved' beside 'verified',
+        # same sample-shop guard, same owner_chat_id IS NOT NULL
+        # filter), so the dashboard indicator answers the question the
+        # bot will actually face. A missing shop_registrations table
+        # (API-only DBs) means no owner chat exists: routable False,
+        # never a 500. No audit row: this is a read, like the list.
+        shop_routing = re.fullmatch(r"/api/admin/shops/(\d+)/routing", path)
+        if shop_routing and method == "GET":
+            auth, error = _auth_response(environ, start_response, "owner")
+            if error is not None:
+                return error
+            shop_id = int(shop_routing.group(1))
+            with connect() as con:
+                shop = con.execute("SELECT id, name FROM shops WHERE id=?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "404 Not Found",
+                                         {"error": "Shop not found"})
+                name = (shop["name"] or "").strip()
+                routable = False
+                reg_status = None
+                reg_id = None
+                has_regs = con.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='shop_registrations'"
+                ).fetchone()[0]
+                if has_regs and name and not name.lower().startswith("sample"):
+                    row = con.execute(
+                        "SELECT id, status, owner_chat_id FROM shop_registrations "
+                        "WHERE lower(shop_name)=lower(?) AND owner_chat_id IS NOT NULL "
+                        "ORDER BY CASE status WHEN 'verified' THEN 0 "
+                        "WHEN 'approved' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, "
+                        "id DESC LIMIT 1", (name,)).fetchone()
+                    if row:
+                        reg_status = row["status"]
+                        reg_id = row["id"]
+                        routable = True
+            return json_response(start_response, "200 OK",
+                                 {"shop_id": shop_id, "shop_name": shop["name"],
+                                  "routable": routable,
+                                  "registration_status": reg_status,
+                                  "registration_id": reg_id})
+        # --- Shop promo banners (v19.68, Min 2026-11-24) -------------
+        # Per-shop carousel images on the shop overview tab. A banner
+        # always names one dish of the SAME shop; tapping it in the app
+        # adds that dish to the cart. At most 20 banners per shop.
+        admin_shop_banners = re.fullmatch(r"/api/admin/shops/(\d+)/promo-banners", path)
+        if admin_shop_banners and method in ("GET", "POST"):
+            auth, error = _auth_response(environ, start_response, "owner", "merchant")
+            if error is not None:
+                return error
+            shop_id = int(admin_shop_banners.group(1))
+            with connect() as con:
+                _ensure_shop_promo_banners(con)
+                shop = con.execute("SELECT id FROM shops WHERE id=?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "404 Not Found", {"error": "Shop not found"})
+                if auth[0] == "merchant" and _caller_shop_id(con, auth) != shop_id:
+                    return json_response(start_response, "403 Forbidden", {"error": "Role not permitted for this action"})
+                if method == "GET":
+                    rows = con.execute(
+                        "SELECT " + _PROMO_BANNER_COLUMNS +
+                        " FROM shop_promo_banners WHERE shop_id=? ORDER BY sort_order,id",
+                        (shop_id,)).fetchall()
+                    return json_response(start_response, "200 OK", {
+                        "shop_id": shop_id,
+                        "banners": [_promo_banner_row(r) for r in rows]})
+                data = read_json(environ)
+                fields, err = _clean_promo_banner_fields(data, True)
+                if err is not None:
+                    return json_response(start_response, "400 Bad Request", {"error": err})
+                count = con.execute(
+                    "SELECT COUNT(*) FROM shop_promo_banners WHERE shop_id=?", (shop_id,)).fetchone()[0]
+                if count >= 20:
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "At most 20 promo banners per shop"})
+                if fields.get("dish_id") is not None and not _promo_dish_ok(con, shop_id, fields["dish_id"]):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "dish_id does not belong to this shop"})
+                if fields.get("sort_order") is None:
+                    fields["sort_order"] = con.execute(
+                        "SELECT COALESCE(MAX(sort_order), -1) FROM shop_promo_banners WHERE shop_id=?",
+                        (shop_id,)).fetchone()[0] + 1
+                now = utc_now()
+                cur = con.execute(
+                    "INSERT INTO shop_promo_banners(shop_id,image_url,dish_id,dish_name,sort_order,is_active,created_at,updated_at)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (shop_id, fields["image_url"], fields.get("dish_id"), fields["dish_name"],
+                     fields["sort_order"], fields.get("is_active", 1), now, now))
+                banner_id = cur.lastrowid
+                _audit(con, auth[1], "shop_promo_banner.create", "shop_promo_banner", banner_id,
+                       {"shop_id": shop_id, "dish_name": fields["dish_name"]})
+                row = con.execute(
+                    "SELECT " + _PROMO_BANNER_COLUMNS + " FROM shop_promo_banners WHERE id=?",
+                    (banner_id,)).fetchone()
+            return json_response(start_response, "201 Created", {"banner": _promo_banner_row(row)})
+        admin_banner = re.fullmatch(r"/api/admin/shop-promo-banners/(\d+)", path)
+        if admin_banner and method in ("PUT", "DELETE"):
+            auth, error = _auth_response(environ, start_response, "owner", "merchant")
+            if error is not None:
+                return error
+            banner_id = int(admin_banner.group(1))
+            with connect() as con:
+                _ensure_shop_promo_banners(con)
+                row = con.execute(
+                    "SELECT " + _PROMO_BANNER_COLUMNS + " FROM shop_promo_banners WHERE id=?",
+                    (banner_id,)).fetchone()
+                if not row:
+                    return json_response(start_response, "404 Not Found", {"error": "Promo banner not found"})
+                if auth[0] == "merchant" and _caller_shop_id(con, auth) != row["shop_id"]:
+                    return json_response(start_response, "403 Forbidden", {"error": "Role not permitted for this action"})
+                if method == "DELETE":
+                    con.execute("DELETE FROM shop_promo_banners WHERE id=?", (banner_id,))
+                    _audit(con, auth[1], "shop_promo_banner.delete", "shop_promo_banner", banner_id,
+                           {"shop_id": row["shop_id"]})
+                    return json_response(start_response, "200 OK", {"deleted": True, "id": banner_id})
+                data = read_json(environ)
+                fields, err = _clean_promo_banner_fields(data, False)
+                if err is not None:
+                    return json_response(start_response, "400 Bad Request", {"error": err})
+                if fields.get("dish_id") is not None and not _promo_dish_ok(con, row["shop_id"], fields["dish_id"]):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "dish_id does not belong to this shop"})
+                updated_keys = [k for k in ("image_url", "dish_id", "dish_name", "sort_order", "is_active") if k in fields]
+                if updated_keys:
+                    sets = [k + "=?" for k in updated_keys]
+                    params = [fields[k] for k in updated_keys]
+                    sets.append("updated_at=?")
+                    params.append(utc_now())
+                    params.append(banner_id)
+                    con.execute("UPDATE shop_promo_banners SET " + ", ".join(sets) + " WHERE id=?", params)
+                    _audit(con, auth[1], "shop_promo_banner.update", "shop_promo_banner", banner_id,
+                           {"shop_id": row["shop_id"], "updated": updated_keys})
+                row = con.execute(
+                    "SELECT " + _PROMO_BANNER_COLUMNS + " FROM shop_promo_banners WHERE id=?",
+                    (banner_id,)).fetchone()
+            return json_response(start_response, "200 OK", {"banner": _promo_banner_row(row)})
         if method == "GET" and path == "/api/admin/riders":
             # Owner, finance, support and operations may read riders.
             # Merchants never see the platform's rider list. Phone
@@ -3048,6 +3999,7 @@ def application(environ, start_response):
             if error is not None:
                 return error
             with connect() as con:
+                _add_missing_home_dish_columns(con)
                 rows = con.execute(
                     "SELECT * FROM home_dishes ORDER BY sort_order, id").fetchall()
             return json_response(start_response, "200 OK",
@@ -3061,13 +4013,18 @@ def application(environ, start_response):
             if err is not None:
                 return json_response(start_response, "400 Bad Request", {"error": err})
             with connect() as con:
+                _add_missing_home_dish_columns(con)
+                if fields.get("shop_id") is not None and not _dish_shop_ok(con, fields["shop_id"]):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "Only an approved shop can be linked to a dish"})
                 max_order = con.execute(
                     "SELECT COALESCE(MAX(sort_order), -1) FROM home_dishes").fetchone()[0]
                 cur = con.execute(
-                    "INSERT INTO home_dishes(name,description,price,currency,image_url,category,glyph,unit,sort_order,is_available,created_at) VALUES(?,?,?,?,?,?,?,?,?,1,?)",
+                    "INSERT INTO home_dishes(name,description,price,currency,image_url,category,glyph,unit,sort_order,is_available,created_at,options,shop_id) VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?)",
                     (fields["name"], fields.get("description"), fields.get("price"),
                      fields.get("currency", "THB"), fields.get("image_url"), fields["category"],
-                     fields.get("glyph", "bowl"), fields.get("unit", "၁ ပွဲ"), max_order + 1, utc_now()))
+                     fields.get("glyph", "bowl"), fields.get("unit", "၁ ပွဲ"), max_order + 1, utc_now(),
+                     fields.get("options"), fields.get("shop_id")))
                 dish_id = cur.lastrowid
                 _audit(con, auth[1], "home_dish.create", "home_dish", dish_id,
                        {"name": fields["name"], "category": fields["category"]})
@@ -3330,20 +4287,13 @@ def application(environ, start_response):
             return json_response(start_response, "200 OK",
                                  {"review_id": review_id, "status": new_status})
         if method == "POST" and path == "/api/admin/products":
-            # Creating a product sets its price (money): owner + finance,
-            # and a merchant for their own shop only (the shop_id in the
-            # request is ignored for merchants — the session decides).
-            auth, error = _auth_response(environ, start_response, "owner", "finance", "merchant")
+            # Creating a product sets its price (money): owner + finance
+            # only. Merchants cannot create products since v19.71
+            # (availability-only via PUT); a merchant POST is 403.
+            auth, error = _auth_response(environ, start_response, "owner", "finance")
             if error is not None:
                 return error
             data = read_json(environ)
-            if auth[0] == "merchant":
-                with connect() as con:
-                    forced_shop = _caller_shop_id(con, auth)
-                if forced_shop is None:
-                    return json_response(start_response, "403 Forbidden",
-                                         {"error": "Merchant account is not linked to a shop"})
-                data["shop_id"] = forced_shop
             try:
                 shop_id, name, price = int(data["shop_id"]), str(data["name"]).strip(), float(data["price"])
                 if not name or len(name) > 200 or not math.isfinite(price) or price < 0:
@@ -3403,23 +4353,37 @@ def application(environ, start_response):
                     "error": "API order intake is disabled until the single-writer order flow is enabled"})
             client_ip = (environ.get("REMOTE_ADDR") or "").strip() or "unknown"
             if _public_order_rate_limited("ip:" + client_ip, 30):
+                _log_error("order_intake_429", "too many order attempts from one address")
                 return json_response(start_response, "429 Too Many Requests",
                                      {"error": "Too many order attempts. Please wait a minute and try again."})
             data = read_json(environ)
             user = _validate_init_data(data.get("initData"))
-            if user is None:
-                return json_response(start_response, "401 Unauthorized",
-                                     {"error": "Invalid Telegram session. Open the Mini App from @SafeDeli_bot and try again."})
-            if _public_order_rate_limited(f"user:{user['id']}", 10):
-                return json_response(start_response, "429 Too Many Requests",
-                                     {"error": "Too many order attempts. Please wait a minute and try again."})
-            order, error = _validate_public_order(data.get("order"), user["id"])
+            if user is not None:
+                if _public_order_rate_limited(f"user:{user['id']}", 10):
+                    _log_error("order_intake_429", "too many order attempts for one Telegram user")
+                    return json_response(start_response, "429 Too Many Requests",
+                                         {"error": "Too many order attempts. Please wait a minute and try again."})
+                order, error = _validate_public_order(data.get("order"), user["id"], user.get("username"))
+            else:
+                # Phone path (v19.55, Min's decision — phone number
+                # only, free): a browser order with no Telegram
+                # session is accepted on the phone number alone.
+                # The customer_chat_id stays NULL; the customer
+                # follows the order in the app (My Orders by phone)
+                # and accepts the fee there. A phone order can never
+                # be a test order (see _validate_public_order).
+                order, error = _validate_public_order(data.get("order"), None)
+                if error is None and _public_order_rate_limited(f"phone:{order['sender_phone']}", 10):
+                    _log_error("order_intake_429", "too many order attempts for one phone number")
+                    return json_response(start_response, "429 Too Many Requests",
+                                         {"error": "Too many order attempts. Please wait a minute and try again."})
             if error is not None:
+                _log_error("order_intake_400", error)
                 return json_response(start_response, "400 Bad Request", {"error": error})
             # v19.15 24/7: the only 409 left is a manual close. The
             # open/close fields below describe the DELIVERY window
             # (06:00–22:00 default), not an ordering window.
-            if not _server_route_can_order_now(user["id"]):
+            if not _server_route_can_order_now(user["id"] if user is not None else None):
                 open_min, close_min = _server_route_hours_minutes()
                 return json_response(start_response, "409 Conflict", {
                     "error": "closed",
@@ -3473,15 +4437,16 @@ def application(environ, start_response):
                        (order_no, created_at, customer_name, customer_chat_id,
                         sender_phone, pickup, dropoff, receiver_phone, item,
                         source, note, shop, shop_id, idempotency_key, status, order_status,
-                        customer_location, is_test, picked_up)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
+                        customer_location, is_test, picked_up, telegram_username, items_json)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
                     (order_no, now.isoformat(timespec="seconds"),
                      order["customer_name"], order["customer_chat_id"],
                      order["sender_phone"], order["pickup"], order["dropoff"],
                      order["receiver_phone"], order["item"], "api",
                      order["note"], order["shop"], shop_id_value,
                      order["idempotency_key"],
-                     "new", "pending", customer_location_json, order["is_test"]))
+                     "new", "pending", customer_location_json, order["is_test"],
+                     order["telegram_username"], order["items_json"]))
             return json_response(start_response, "201 Created", {
                 "order_no": order_no, "status": "pending", "duplicate": False})
         # POST /api/public/service-bookings — v19.47 (Min 2026-11-20).
@@ -3535,17 +4500,21 @@ def application(environ, start_response):
                 con.execute("CREATE TABLE IF NOT EXISTS service_bookings ("
                             "id INTEGER PRIMARY KEY AUTOINCREMENT, booking_id TEXT NOT NULL UNIQUE, "
                             "service TEXT NOT NULL, service_name TEXT NOT NULL, "
-                            "customer_name TEXT NOT NULL, customer_phone TEXT NOT NULL, "
+                            "customer_name TEXT NOT NULL, customer_phone TEXT NOT NULL, customer_chat_id INTEGER, "
                             "fields_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'new', "
                             "picked_up INTEGER NOT NULL DEFAULT 0, picked_up_at TEXT, "
                             "created_at TEXT NOT NULL)")
+                # v19.53: booking-card ↩️ needs the customer chat id.
+                _sb_cols = {r[1] for r in con.execute("PRAGMA table_info(service_bookings)")}
+                if "customer_chat_id" not in _sb_cols:
+                    con.execute("ALTER TABLE service_bookings ADD COLUMN customer_chat_id INTEGER")
                 existing = con.execute("SELECT booking_id FROM service_bookings WHERE booking_id=?", (booking_id,)).fetchone()
                 if existing:
                     con.commit()
                     return json_response(start_response, "200 OK", {"booking_id": booking_id, "status": "received", "duplicate": True})
                 now = datetime.now(YANGON_TZ)
-                con.execute("INSERT INTO service_bookings (booking_id, service, service_name, customer_name, customer_phone, fields_json, status, created_at) VALUES (?,?,?,?,?,?, 'new', ?)",
-                            (booking_id, service, service_name, cname, cphone, fields_json, now.isoformat(timespec="seconds")))
+                con.execute("INSERT INTO service_bookings (booking_id, service, service_name, customer_name, customer_phone, customer_chat_id, fields_json, status, created_at) VALUES (?,?,?,?,?,?,?, 'new', ?)",
+                            (booking_id, service, service_name, cname, cphone, user["id"], fields_json, now.isoformat(timespec="seconds")))
                 con.commit()
             return json_response(start_response, "201 Created", {"booking_id": booking_id, "status": "received", "duplicate": False})
         # POST /api/public/order-receipt — receipt-photo Confirm (2026-11-14).
@@ -3687,26 +4656,42 @@ def application(environ, start_response):
             auth, error = _auth_response(environ, start_response)
             if error is not None:
                 return error
-            role, username, user_id = auth
+            role, username, user_id, selected = auth
             display_name = username
             shop_id, shop_name = None, None
+            owned_shops = []
             if user_id is not None:
                 with connect() as con:
-                    row = con.execute("SELECT display_name FROM admin_users WHERE id = ?",
+                    row = con.execute("SELECT * FROM admin_users WHERE id = ?",
                                       (user_id,)).fetchone()
                     if row:
                         display_name = row["display_name"]
                     if role == "merchant":
-                        shop_id = _caller_shop_id(con, auth)
-                        if shop_id is not None:
+                        # Display selection: the session's selected shop
+                        # (or the primary link), named even when it is
+                        # suspended — usability is enforced per request
+                        # by _caller_shop_id, not here.
+                        owned = _owned_shop_ids(con, user_id)
+                        primary = _row_get(row, "shop_id") if row else None
+                        candidate = selected if selected is not None else primary
+                        if candidate is not None and candidate in owned:
+                            shop_id = candidate
                             shop = con.execute("SELECT name FROM shops WHERE id = ?",
                                                (shop_id,)).fetchone()
                             shop_name = shop["name"] if shop else None
+                        ordered = ([primary] if primary in owned else []) + sorted(
+                            sid for sid in owned if sid != primary)
+                        for sid in ordered:
+                            srow = con.execute("SELECT name FROM shops WHERE id = ?", (sid,)).fetchone()
+                            if srow:
+                                owned_shops.append({"id": sid, "name": srow["name"]})
             payload = {"username": username, "display_name": display_name, "role": role,
                        "auth_method": "session" if user_id is not None else "legacy_token"}
             if role == "merchant":
                 payload["shop_id"] = shop_id
                 payload["shop_name"] = shop_name
+                payload["shops"] = owned_shops
+                payload["selected_shop_id"] = shop_id
             return json_response(start_response, "200 OK", payload)
         # --- Dashboard settings: global hours, delivery fee, banners,
         # registration-form fields (owner edits; every role reads) ------------
@@ -3853,12 +4838,13 @@ def application(environ, start_response):
                 has_pin = "latitude" in cleaned and "longitude" in cleaned
                 cur = con.execute(
                     "INSERT INTO shops(registration_id,name,category,address,phone,latitude,longitude,"
-                    "photo_url,area,maps_url,video_url,photo_urls,interior_photo_urls,menu_url,menu_updated_at,"
-                    "verified,is_open,status,created_at) VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,'active',?)",
+                    "photo_url,area,maps_url,video_url,logo_url,photo_urls,interior_photo_urls,menu_url,menu_updated_at,"
+                    "verified,is_open,status,created_at) VALUES(NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,'active',?)",
                     (cleaned["name"], cleaned["category"], cleaned["address"], cleaned["phone"],
                      cleaned.get("latitude"), cleaned.get("longitude"),
                      cleaned.get("photo_url"), cleaned.get("area"),
                      cleaned.get("maps_url"), cleaned.get("video_url"),
+                     cleaned.get("logo_url"),
                      cleaned.get("photo_urls"), cleaned.get("interior_photo_urls"),
                      cleaned.get("menu_url"),
                      # A menu given at creation is a NEW menu — stamp it
@@ -3940,6 +4926,12 @@ def application(environ, start_response):
                                (shop_id,)).fetchone()["n"]:
                     return json_response(start_response, "409 Conflict",
                                          {"error": "Shop has a merchant account"})
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "merchant_shops" in tables and con.execute(
+                        "SELECT COUNT(*) AS n FROM merchant_shops WHERE shop_id = ?",
+                        (shop_id,)).fetchone()["n"]:
+                    return json_response(start_response, "409 Conflict",
+                                         {"error": "Shop has a merchant account"})
                 shop_name = shop["name"]
                 con.execute("DELETE FROM shop_hours WHERE shop_id = ?", (shop_id,))
                 products_deleted = con.execute(
@@ -3983,6 +4975,134 @@ def application(environ, start_response):
         # no GPS coordinates. Shop phone is the shop's PUBLIC contact
         # number (shown on its card). NOTE: these handlers must stay
         # below _read_settings (defined above in this function).
+        # Matrix proxy (v19.67): the Mini App asks for travel times
+        # from the customer's location to every shop with coordinates,
+        # to show distance/time on the shop cards and sort nearest
+        # first. Same rules as /api/route: server-side token only,
+        # Tachileik box only, capped point counts so one call cannot
+        # burn the quota (Matrix bills per element).
+        if method == "GET" and path == "/api/matrix":
+            query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=False)
+
+            def _parse_points(raw):
+                pts = []
+                for part in raw.split(";"):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    lon_s, _sep, lat_s = part.partition(",")
+                    pts.append((float(lon_s), float(lat_s)))
+                return pts
+
+            try:
+                origins = _parse_points(query.get("origins", [""])[0])
+                dests = _parse_points(query.get("destinations", [""])[0])
+            except (ValueError, TypeError):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Invalid coordinates"})
+            if not origins or not dests:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Invalid coordinates"})
+            if len(origins) > 5 or len(dests) > 25 or len(origins) * len(dests) > 100:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Too many points"})
+            all_pts = origins + dests
+            if not all(-180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0
+                       for lon, lat in all_pts):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Coordinates out of range"})
+            if not all(99.80 <= lon <= 99.98 and 20.38 <= lat <= 20.52
+                       for lon, lat in all_pts):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Route outside the delivery area"})
+            profile = (query.get("profile", ["driving"])[0] or "driving").strip()
+            if profile not in ("driving", "driving-traffic", "walking"):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Invalid profile"})
+            token = (os.environ.get("MAPBOX_TOKEN") or "").strip()
+            if not token:
+                return json_response(start_response, "503 Service Unavailable",
+                                     {"error": "Route service is not configured"})
+            coords = ";".join(f"{lon},{lat}" for lon, lat in all_pts)
+            sources = ";".join(str(i) for i in range(len(origins)))
+            destinations = ";".join(str(len(origins) + i) for i in range(len(dests)))
+            upstream = ("https://api.mapbox.com/directions-matrix/v1/mapbox/" + profile + "/"
+                        + coords + "?sources=" + sources + "&destinations=" + destinations
+                        + "&annotations=distance,duration&access_token="
+                        + quote(token, safe=""))
+            try:
+                req = urllib.request.Request(upstream, headers={"Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                logging.exception("matrix proxy: upstream request failed")
+                return json_response(start_response, "502 Bad Gateway",
+                                     {"error": "Route service is unavailable"})
+            durations = payload.get("durations")
+            distances = payload.get("distances")
+            if payload.get("code") != "Ok" or not isinstance(durations, list) \
+                    or not isinstance(distances, list):
+                return json_response(start_response, "502 Bad Gateway",
+                                     {"error": "No route found"})
+            return json_response(start_response, "200 OK", {
+                "durations": durations,
+                "distances": distances})
+        # Route proxy (v19.66): the Mini App draws the road route from
+        # the customer's location to the shop on the shop-detail map. The
+        # Mapbox token lives in the server environment only (MAPBOX_TOKEN)
+        # and is never sent to the client. Both points must sit inside
+        # the Tachileik box so the endpoint cannot be used as an open
+        # proxy for arbitrary Mapbox calls.
+        if method == "GET" and path == "/api/route":
+            query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=False)
+            try:
+                from_lon = float(query.get("from_lon", [""])[0])
+                from_lat = float(query.get("from_lat", [""])[0])
+                to_lon = float(query.get("to_lon", [""])[0])
+                to_lat = float(query.get("to_lat", [""])[0])
+            except (ValueError, TypeError):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Invalid coordinates"})
+            if not (-180.0 <= from_lon <= 180.0 and -90.0 <= from_lat <= 90.0
+                    and -180.0 <= to_lon <= 180.0 and -90.0 <= to_lat <= 90.0):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Coordinates out of range"})
+            if not (99.80 <= from_lon <= 99.98 and 20.38 <= from_lat <= 20.52
+                    and 99.80 <= to_lon <= 99.98 and 20.38 <= to_lat <= 20.52):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Route outside the delivery area"})
+            profile = (query.get("profile", ["driving"])[0] or "driving").strip()
+            if profile not in ("driving", "driving-traffic", "walking"):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Invalid profile"})
+            token = (os.environ.get("MAPBOX_TOKEN") or "").strip()
+            if not token:
+                return json_response(start_response, "503 Service Unavailable",
+                                     {"error": "Route service is not configured"})
+            coords = f"{from_lon},{from_lat};{to_lon},{to_lat}"
+            upstream = ("https://api.mapbox.com/directions/v5/mapbox/" + profile + "/"
+                        + coords + "?geometries=geojson&overview=full&access_token="
+                        + quote(token, safe=""))
+            try:
+                req = urllib.request.Request(upstream, headers={"Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                logging.exception("route proxy: upstream request failed")
+                return json_response(start_response, "502 Bad Gateway",
+                                     {"error": "Route service is unavailable"})
+            if payload.get("code") != "Ok" or not payload.get("routes"):
+                return json_response(start_response, "502 Bad Gateway",
+                                     {"error": "No route found"})
+            route = payload["routes"][0]
+            geometry = route.get("geometry") or {}
+            if geometry.get("type") != "LineString" or not geometry.get("coordinates"):
+                return json_response(start_response, "502 Bad Gateway",
+                                     {"error": "No route found"})
+            return json_response(start_response, "200 OK", {
+                "distance_m": route.get("distance"),
+                "duration_s": route.get("duration"),
+                "geometry": geometry})
         if method == "GET" and path == "/api/public/shops":
             query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=False)
             try:
@@ -3996,10 +5116,21 @@ def application(environ, start_response):
                 featured = {s for s in (settings.get("featured_shop_ids") or [])
                             if isinstance(s, int) and not isinstance(s, bool)}
                 rows = con.execute("""SELECT s.id,s.name,s.category,s.area,s.address,s.phone,
-                    s.photo_url,s.maps_url,s.video_url,s.photo_urls,s.interior_photo_urls,s.menu_url,
+                    s.photo_url,s.maps_url,s.video_url,s.logo_url,s.photo_urls,s.interior_photo_urls,s.menu_url,
                     s.verified,s.is_open,s.status,s.created_at,s.menu_updated_at,s.latitude,s.longitude
                     FROM shops s WHERE s.status='active' AND s.verified=1
                     ORDER BY s.name,s.id LIMIT ?""", (limit,)).fetchall()
+                _ensure_shop_promo_banners(con)
+                banner_rows = con.execute(
+                    "SELECT id,shop_id,image_url,dish_id,dish_name,sort_order"
+                    " FROM shop_promo_banners WHERE is_active=1"
+                    " ORDER BY shop_id,sort_order,id").fetchall()
+                banners_by_shop = {}
+                for br in banner_rows:
+                    banners_by_shop.setdefault(br["shop_id"], []).append({
+                        "id": br["id"], "image_url": br["image_url"],
+                        "dish_id": br["dish_id"], "dish_name": br["dish_name"],
+                        "sort_order": br["sort_order"]})
                 now_yangon = datetime.now(YANGON_TZ)
                 shops = []
                 for r in rows:
@@ -4033,6 +5164,7 @@ def application(environ, start_response):
                         # Mini App could not show them. Lists are
                         # stored as JSON text; parse them back.
                         "video_url": shop["video_url"],
+                        "logo_url": shop["logo_url"],
                         "photo_urls": _shop_media_list(shop.get("photo_urls")),
                         "interior_photo_urls": _shop_media_list(shop.get("interior_photo_urls")),
                         "menu_url": shop["menu_url"],
@@ -4043,7 +5175,8 @@ def application(environ, start_response):
                         # or unverified shop never leaks a position.
                         "latitude": shop["latitude"],
                         "longitude": shop["longitude"],
-                        "maps_url": shop["maps_url"]})
+                        "maps_url": shop["maps_url"],
+                        "promo_banners": banners_by_shop.get(shop["id"], [])})
             return json_response(start_response, "200 OK", {"shops": shops})
         if method == "GET" and path == "/api/public/products":
             query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=False)
@@ -4087,15 +5220,17 @@ def application(environ, start_response):
             except (ValueError, TypeError):
                 return json_response(start_response, "400 Bad Request", {"error": "Invalid limit"})
             with connect() as con:
+                _add_missing_home_dish_columns(con)
                 rows = con.execute(
-                    "SELECT id,name,description,price,currency,image_url,category,glyph,unit,sort_order "
+                    "SELECT id,name,description,price,currency,image_url,category,glyph,unit,sort_order,options,shop_id "
                     "FROM home_dishes WHERE is_available=1 ORDER BY sort_order, id LIMIT ?",
                     (limit,)).fetchall()
             return json_response(start_response, "200 OK", {"dishes": [{
                 "id": r["id"], "name": r["name"], "description": r["description"],
                 "price": r["price"], "currency": r["currency"], "image_url": r["image_url"],
                 "category": r["category"], "glyph": r["glyph"], "unit": r["unit"],
-                "sort_order": r["sort_order"]} for r in rows]})
+                "sort_order": r["sort_order"], "shop_id": r["shop_id"],
+                "options": _parse_dish_options(r["options"])} for r in rows]})
         # GET /api/public/popular-today — v19.47 (Min 2026-11-20):
         # the 5 dish names ordered most TODAY (Yangon date), from
         # real orders only: test orders (is_test) and cancelled
@@ -4135,18 +5270,104 @@ def application(environ, start_response):
                 cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
                 if "idempotency_key" not in cols:
                     return json_response(start_response, "404 Not Found", {"error": "Order not found"})
+                extra = ",fee_status,delivery_fee,fee_note" if {"fee_status", "delivery_fee", "fee_note"} <= cols else ""
                 row = con.execute(
-                    "SELECT id,order_no,shop_id,order_status FROM orders WHERE idempotency_key=?",
+                    "SELECT id,order_no,shop_id,order_status" + extra + " FROM orders WHERE idempotency_key=?",
                     (key,)).fetchone()
                 if not row:
                     return json_response(start_response, "404 Not Found", {"error": "Order not found"})
                 reviewed = con.execute(
                     "SELECT COUNT(*) FROM reviews WHERE order_id=?", (row["id"],)).fetchone()[0] > 0
+            keys = row.keys()
             return json_response(start_response, "200 OK", {
                 "order_no": row["order_no"],
                 "shop_id": row["shop_id"],
                 "order_status": row["order_status"] if row["order_status"] is not None else "pending",
+                "fee_status": row["fee_status"] if "fee_status" in keys else None,
+                "delivery_fee": row["delivery_fee"] if "delivery_fee" in keys else None,
+                "fee_note": row["fee_note"] if "fee_note" in keys else None,
                 "reviewed": reviewed})
+        # GET /api/public/my-orders?phone=<Myanmar number> — v19.55
+        # (Min's decision: phone number only, free). A browser
+        # customer gets their account back with just their phone
+        # number: the orders placed with it (latest 20, non-test),
+        # with their fee state, so the app can show the fee-accept
+        # buttons. The phone number IS the key — anyone who knows it
+        # sees these orders (Min accepted this tradeoff).
+        if method == "GET" and path == "/api/public/my-orders":
+            query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=False)
+            phone = _normalize_mm_phone_api((query.get("phone", [""])[0] or ""))
+            if not phone:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "phone must be a Myanmar number starting with 09"})
+            client_ip = (environ.get("REMOTE_ADDR") or "").strip() or "unknown"
+            if _public_order_rate_limited("myorders:" + client_ip, 30):
+                return json_response(start_response, "429 Too Many Requests",
+                                     {"error": "Too many requests. Please wait a minute and try again."})
+            with connect() as con:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
+                if "sender_phone" not in cols:
+                    return json_response(start_response, "200 OK", {"orders": []})
+                extra = ",fee_status,delivery_fee,fee_note" if {"fee_status", "delivery_fee", "fee_note"} <= cols else ""
+                rows = con.execute(
+                    "SELECT order_no,created_at,shop,item,order_status" + extra +
+                    " FROM orders WHERE sender_phone=? AND COALESCE(is_test,0)=0"
+                    " ORDER BY created_at DESC,id DESC LIMIT 20", (phone,)).fetchall()
+            orders = []
+            for r in rows:
+                keys = r.keys()
+                orders.append({
+                    "order_no": r["order_no"], "created_at": r["created_at"],
+                    "shop": r["shop"], "item": r["item"],
+                    "order_status": r["order_status"] if r["order_status"] is not None else "pending",
+                    "delivery_fee": r["delivery_fee"] if "delivery_fee" in keys else None,
+                    "fee_status": r["fee_status"] if "fee_status" in keys else None,
+                    "fee_note": r["fee_note"] if "fee_note" in keys else None,
+                })
+            return json_response(start_response, "200 OK", {"orders": orders})
+        # POST /api/public/orders/<order_no>/fee-decision — v19.55: a
+        # phone customer accepts/declines the delivery fee IN THE APP
+        # (the bot cannot message them — they have no Telegram chat
+        # id). The phone number must match the order's sender_phone,
+        # and the fee must still be pending (atomic UPDATE — one
+        # decision only). On accept the bot's phone-fee job sends the
+        # order to the shop; on decline the order is cancelled and the
+        # shop never hears.
+        fee_decision_match = re.fullmatch(r"/api/public/orders/(SD-\d{8}-\d{3})/fee-decision", path)
+        if method == "POST" and fee_decision_match:
+            data = read_json(environ)
+            phone = _normalize_mm_phone_api(str(data.get("phone") or ""))
+            decision = str(data.get("decision") or "").strip().lower()
+            if not phone:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "phone must be a Myanmar number starting with 09"})
+            if decision not in ("accept", "decline"):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "decision must be accept or decline"})
+            order_no = fee_decision_match.group(1)
+            client_ip = (environ.get("REMOTE_ADDR") or "").strip() or "unknown"
+            if _public_order_rate_limited("feedecision:" + client_ip, 30):
+                return json_response(start_response, "429 Too Many Requests",
+                                     {"error": "Too many requests. Please wait a minute and try again."})
+            with connect() as con:
+                _add_missing_order_columns(con)
+                row = con.execute("SELECT id,sender_phone,fee_status,delivery_fee FROM orders WHERE order_no=?", (order_no,)).fetchone()
+                if not row:
+                    return json_response(start_response, "404 Not Found", {"error": "Order not found"})
+                if (row["sender_phone"] or "") != phone:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "This order belongs to another phone number"})
+                new_status = "accepted" if decision == "accept" else "declined"
+                cur = con.execute("UPDATE orders SET fee_status=? WHERE id=? AND fee_status='pending'",
+                                  (new_status, row["id"]))
+                if cur.rowcount != 1:
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "The fee has already been decided"})
+                if decision == "decline":
+                    con.execute("UPDATE orders SET order_status='cancelled' WHERE id=?", (row["id"],))
+                con.commit()
+            return json_response(start_response, "200 OK", {"order_no": order_no, "fee_status": new_status,
+                                                            "delivery_fee": row["delivery_fee"]})
         # GET /api/public/reviews?shop_id=<id> — APPROVED reviews only,
         # plus the average + count computed from approved rows alone.
         # Zero approved reviews -> average null, count 0, empty list:
@@ -4346,6 +5567,9 @@ def application(environ, start_response):
             if not isinstance(data, dict) or not data:
                 return json_response(start_response, "400 Bad Request",
                                      {"error": "No changes provided"})
+            if auth[0] == "merchant" and set(data) - {"is_available"}:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Merchants may only change is_available"})
             price, available = data.get("price"), data.get("is_available")
             has_image = "image_url" in data
             image_url = data.get("image_url")
@@ -4353,6 +5577,10 @@ def application(environ, start_response):
             group_name = data.get("group_name")
             has_order = "sort_order" in data
             sort_order = data.get("sort_order")
+            has_name = "name" in data
+            name = data.get("name")
+            has_desc = "description" in data
+            description = data.get("description")
             if price is not None and (isinstance(price, bool) or not isinstance(price, (int, float))
                                       or not math.isfinite(price) or price < 0):
                 return json_response(start_response, "400 Bad Request",
@@ -4385,9 +5613,23 @@ def application(environ, start_response):
                         or sort_order < 0):
                     return json_response(start_response, "400 Bad Request",
                                          {"error": "sort_order must be a non-negative integer"})
-            if price is None and available is None and not has_image and not has_group and not has_order:
+            if has_name:
+                if (not isinstance(name, str) or not name.strip()
+                        or len(name.strip()) > 120):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "name must be 1-120 characters"})
+                name = name.strip()
+            if has_desc:
+                if description is not None and (not isinstance(description, str)
+                        or len(description) > 500):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "description must be at most 500 characters"})
+                if isinstance(description, str) and not description.strip():
+                    description = None
+            if (price is None and available is None and not has_image
+                    and not has_group and not has_order and not has_name and not has_desc):
                 return json_response(start_response, "400 Bad Request",
-                                     {"error": "Provide price and/or is_available and/or image_url and/or group_name and/or sort_order"})
+                                     {"error": "Provide name and/or price and/or is_available and/or image_url and/or group_name and/or sort_order"})
             with connect() as con:
                 product = con.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
                 if not product:
@@ -4396,11 +5638,15 @@ def application(environ, start_response):
                 if auth[0] == "merchant" and product["shop_id"] != _caller_shop_id(con, auth):
                     return json_response(start_response, "403 Forbidden",
                                          {"error": "Role not permitted for this action"})
-                before = {"price": product["price"],
+                before = {"name": product["name"],
+                          "description": product["description"],
+                          "price": product["price"],
                           "is_available": bool(product["is_available"]),
                           "image_url": product["image_url"],
                           "group_name": product["group_name"],
                           "sort_order": product["sort_order"]}
+                new_name = name if has_name else product["name"]
+                new_desc = description if has_desc else product["description"]
                 new_price = float(price) if price is not None else product["price"]
                 new_avail = (1 if available else 0) if available is not None else product["is_available"]
                 new_image = image_url if has_image else product["image_url"]
@@ -4414,11 +5660,12 @@ def application(environ, start_response):
                     new_order = max_order + 1
                 else:
                     new_order = sort_order if has_order else product["sort_order"]
-                con.execute("UPDATE products SET price = ?, is_available = ?, image_url = ?, group_name = ?, sort_order = ?, updated_at = ? WHERE id = ?",
-                            (new_price, new_avail, new_image, new_group, new_order, utc_now(), product_id))
+                con.execute("UPDATE products SET name = ?, description = ?, price = ?, is_available = ?, image_url = ?, group_name = ?, sort_order = ?, updated_at = ? WHERE id = ?",
+                            (new_name, new_desc, new_price, new_avail, new_image, new_group, new_order, utc_now(), product_id))
                 _audit(con, auth[1], "product.price.update", "product", product_id,
                        {"before": before,
-                        "after": {"price": new_price, "is_available": bool(new_avail),
+                        "after": {"name": new_name, "description": new_desc,
+                                  "price": new_price, "is_available": bool(new_avail),
                                   "image_url": new_image, "group_name": new_group,
                                   "sort_order": new_order}})
                 row = con.execute("SELECT p.id,p.shop_id,s.name AS shop_name,p.name,p.description,"
@@ -4436,6 +5683,7 @@ def application(environ, start_response):
                 return error
             dish_id = int(home_dish_match.group(1))
             with connect() as con:
+                _add_missing_home_dish_columns(con)
                 dish = con.execute("SELECT * FROM home_dishes WHERE id = ?", (dish_id,)).fetchone()
                 if not dish:
                     return json_response(start_response, "404 Not Found",
@@ -4456,6 +5704,9 @@ def application(environ, start_response):
             sets = ", ".join(k + " = ?" for k in fields)
             params = list(fields.values())
             with connect() as con:
+                if fields.get("shop_id") is not None and not _dish_shop_ok(con, fields["shop_id"]):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "Only an approved shop can be linked to a dish"})
                 con.execute("UPDATE home_dishes SET " + sets + ", updated_at = ? WHERE id = ?",
                             (*params, utc_now(), dish_id))
                 _audit(con, auth[1], "home_dish.update", "home_dish", dish_id,
@@ -4669,6 +5920,10 @@ def application(environ, start_response):
                     return json_response(start_response, "409 Conflict",
                                          {"error": "Username already exists"})
                 user_id = cur.lastrowid
+                if role == "merchant" and has_shop_col:
+                    _ensure_merchant_shops(con)
+                    con.execute("INSERT OR IGNORE INTO merchant_shops(admin_user_id, shop_id, created_at) VALUES(?,?,?)",
+                                (user_id, shop_id, utc_now()))
                 _audit(con, auth[1], "admin.user.create", "admin_user", user_id,
                        {"username": username, "role": role,
                         "shop_id": shop_id if role == "merchant" else None})
@@ -4766,6 +6021,14 @@ def application(environ, start_response):
                     params.append(new_shop)
                 params.append(user_id)
                 con.execute(f"UPDATE admin_users SET {sets} WHERE id = ?", params)
+                if has_shop_col:
+                    _ensure_merchant_shops(con)
+                    if new_role == "merchant" and new_shop is not None:
+                        con.execute("INSERT OR IGNORE INTO merchant_shops(admin_user_id, shop_id, created_at) VALUES(?,?,?)",
+                                    (user_id, new_shop, utc_now()))
+                    elif new_role != "merchant":
+                        con.execute("DELETE FROM merchant_shops WHERE admin_user_id=?", (user_id,))
+                        con.execute("UPDATE admin_sessions SET selected_shop_id=NULL WHERE admin_user_id=?", (user_id,))
                 _audit(con, auth[1], "admin.user.update", "admin_user", user_id,
                        {"before": before,
                         "after": {"display_name": new_display, "role": new_role,
@@ -4774,6 +6037,93 @@ def application(environ, start_response):
                 row = con.execute("SELECT id,username,display_name,role,is_active," + shop_sel + ",created_at,updated_at"
                                   " FROM admin_users WHERE id = ?", (user_id,)).fetchone()
             return json_response(start_response, "200 OK", {"user": dict(row)})
+        # --- Merchant shop links (owner only, v19.70) ----------------------
+        # Link extra shops to a merchant account so one login can switch
+        # between them. The primary shop (admin_users.shop_id) is set only
+        # via POST/PUT /api/admin/users and can never be unlinked here;
+        # unlinking a selected shop clears stale selections in the same
+        # transaction, so the next request falls back to the primary.
+        user_shops_match = re.fullmatch(r"/api/admin/users/(\d+)/shops", path)
+        user_shop_match = re.fullmatch(r"/api/admin/users/(\d+)/shops/(\d+)", path)
+        if user_shops_match and method in ("GET", "POST"):
+            auth, error = _auth_response(environ, start_response, "owner")
+            if error is not None:
+                return error
+            user_id = int(user_shops_match.group(1))
+            with connect() as con:
+                _ensure_merchant_shops(con)
+                user = con.execute("SELECT * FROM admin_users WHERE id = ?", (user_id,)).fetchone()
+                if not user:
+                    return json_response(start_response, "404 Not Found",
+                                         {"error": "Admin user not found"})
+                if user["role"] != "merchant":
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "Only merchant accounts have linked shops"})
+                primary = _row_get(user, "shop_id")
+                owned = _owned_shop_ids(con, user_id)
+                if method == "GET":
+                    shops = []
+                    ordered = ([primary] if primary in owned else []) + sorted(
+                        sid for sid in owned if sid != primary)
+                    for sid in ordered:
+                        srow = con.execute("SELECT id, name, status, verified FROM shops WHERE id = ?", (sid,)).fetchone()
+                        if srow:
+                            shops.append({"id": srow["id"], "name": srow["name"],
+                                          "status": srow["status"], "verified": bool(srow["verified"]),
+                                          "primary": sid == primary})
+                    return json_response(start_response, "200 OK",
+                                         {"user_id": user_id, "primary_shop_id": primary, "shops": shops})
+                data = read_json(environ)
+                shop_id = data.get("shop_id")
+                if not isinstance(shop_id, int) or isinstance(shop_id, bool) or shop_id < 1:
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "shop_id must be a positive integer"})
+                shop = con.execute("SELECT id FROM shops WHERE id=? AND status='active' AND verified=1",
+                                   (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "shop_id must be an active, verified shop"})
+                if shop_id in owned:
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "Shop is already linked to this account"})
+                con.execute("INSERT INTO merchant_shops(admin_user_id, shop_id, created_at) VALUES(?,?,?)",
+                            (user_id, shop_id, utc_now()))
+                _audit(con, auth[1], "merchant.shop.link", "admin_user", user_id,
+                       {"shop_id": shop_id})
+            return json_response(start_response, "201 Created",
+                                 {"linked": True, "user_id": user_id, "shop_id": shop_id})
+        if user_shop_match and method == "DELETE":
+            auth, error = _auth_response(environ, start_response, "owner")
+            if error is not None:
+                return error
+            user_id = int(user_shop_match.group(1))
+            shop_id = int(user_shop_match.group(2))
+            with connect() as con:
+                _ensure_merchant_shops(con)
+                user = con.execute("SELECT * FROM admin_users WHERE id = ?", (user_id,)).fetchone()
+                if not user:
+                    return json_response(start_response, "404 Not Found",
+                                         {"error": "Admin user not found"})
+                if user["role"] != "merchant":
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "Only merchant accounts have linked shops"})
+                if _row_get(user, "shop_id") == shop_id:
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "The primary shop cannot be unlinked; change it via the account update"})
+                linked = con.execute("SELECT 1 FROM merchant_shops WHERE admin_user_id=? AND shop_id=?",
+                                     (user_id, shop_id)).fetchone()
+                if not linked:
+                    return json_response(start_response, "404 Not Found",
+                                         {"error": "Shop is not linked to this account"})
+                con.execute("DELETE FROM merchant_shops WHERE admin_user_id=? AND shop_id=?",
+                            (user_id, shop_id))
+                con.execute("UPDATE admin_sessions SET selected_shop_id=NULL"
+                            " WHERE admin_user_id=? AND selected_shop_id=?",
+                            (user_id, shop_id))
+                _audit(con, auth[1], "merchant.shop.unlink", "admin_user", user_id,
+                       {"shop_id": shop_id})
+            return json_response(start_response, "200 OK",
+                                 {"unlinked": True, "user_id": user_id, "shop_id": shop_id})
         # --- Deliveries + rider route (Main Dashboard, 2026-11-11) --------
         # The route link (rider -> shop pickup -> customer drop-off) is
         # recomputed on every read from the latest rider position, so the
@@ -5056,14 +6406,21 @@ def application(environ, start_response):
                 if shop_id is None:
                     return json_response(start_response, "403 Forbidden",
                                          {"error": "Merchant account is not linked to a shop"})
-                shop = con.execute("SELECT id,name,status,verified,is_open FROM shops WHERE id=?", (shop_id,)).fetchone()
+                shop = con.execute("SELECT id,name,status,verified,is_open,phone,address,latitude,longitude,maps_url,video_url,logo_url FROM shops WHERE id=?", (shop_id,)).fetchone()
                 if not shop:
                     return json_response(start_response, "403 Forbidden",
                                          {"error": "Merchant account is not linked to a shop"})
+                query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=False)
+                date_from, date_to, date_err = _parse_date_range(query)
+                if date_err:
+                    return json_response(start_response, "400 Bad Request", {"error": date_err})
+                today0 = datetime.now(ZoneInfo("Asia/Yangon")).date().isoformat()
+                date_from = date_from or today0
+                date_to = date_to or today0
                 cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
                 has_test = "is_test" in cols
-                base = "shop_id=?"
-                params = [shop_id]
+                base = "(shop_id=? OR (shop_id IS NULL AND shop=?))"
+                params = [shop_id, shop["name"]]
                 if has_test:
                     base += " AND COALESCE(is_test,0)=0"
                 today = datetime.now(ZoneInfo("Asia/Yangon")).date().isoformat()
@@ -5086,20 +6443,341 @@ def application(environ, start_response):
                     "SELECT currency, COUNT(*) AS n, COALESCE(SUM(amount),0) AS total FROM financial_ledger"
                     " WHERE shop_id=? AND entry_type='merchant_settlement' AND status='confirmed'"
                     " GROUP BY currency", (shop_id,)).fetchall()
-                where_o = "o.shop_id=?" + (" AND COALESCE(o.is_test,0)=0" if has_test else "")
+                where_o = "(o.shop_id=? OR (o.shop_id IS NULL AND o.shop=?))" + (" AND COALESCE(o.is_test,0)=0" if has_test else "")
                 pending_n = con.execute(
                     "SELECT COUNT(*) FROM orders o WHERE " + where_o + " AND COALESCE(o.order_status,'pending')='delivered'"
                     " AND NOT EXISTS (SELECT 1 FROM financial_ledger f WHERE f.order_id=o.id AND f.entry_type='merchant_settlement')",
-                    (shop_id,)).fetchone()[0]
+                    (shop_id, shop["name"])).fetchone()[0]
+                range_totals = _merchant_range_totals(con, shop_id, shop["name"], date_from, date_to, has_test)
             return json_response(start_response, "200 OK", {
                 "shop": {"id": shop["id"], "name": shop["name"], "status": shop["status"],
-                         "verified": bool(shop["verified"]), "is_open": bool(shop["is_open"])},
+                         "verified": bool(shop["verified"]), "is_open": bool(shop["is_open"]),
+                         "phone": shop["phone"], "address": shop["address"],
+                         "latitude": shop["latitude"], "longitude": shop["longitude"],
+                         "maps_url": shop["maps_url"], "video_url": shop["video_url"],
+                         "logo_url": shop["logo_url"]},
+                "date_from": date_from, "date_to": date_to,
                 "orders_total": orders_total, "orders_today": orders_today,
+                "orders_in_range": range_totals["orders_in_range"],
+                "sales_total": range_totals["sales_total"],
+                "earnings_total": range_totals["earnings_total"],
+                "settled_total": range_totals["settled_total"],
+                "unsettled_total": range_totals["unsettled_total"],
+                "sales_currency": range_totals["sales_currency"],
+                "analytics": range_totals["analytics"],
+                "cancelled_orders": range_totals["cancelled_orders"],
                 "orders_by_status": by_status,
                 "products_total": products_total, "products_available": products_available,
                 "recent_orders": [{**dict(r), "order_status": r["order_status"] or "pending"} for r in recent],
                 "settled_by_currency": [{"currency": r["currency"], "count": r["n"], "total": r["total"]} for r in settled],
                 "pending_settlement_count": pending_n})
+        if method == "POST" and path == "/api/merchant/switch-shop":
+            # Multi-shop merchants (v19.70): switch the CURRENT session's
+            # selected shop. The selection lives on the session row and
+            # is re-validated on every request; there is no request
+            # field that can forge it. Switching to an unowned,
+            # suspended, or unverified shop is refused with the
+            # selection unchanged.
+            auth, error = _auth_response(environ, start_response, "merchant")
+            if error is not None:
+                return error
+            data = read_json(environ)
+            shop_id = data.get("shop_id")
+            if not isinstance(shop_id, int) or isinstance(shop_id, bool) or shop_id < 1:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "shop_id must be a positive integer"})
+            supplied = environ.get("HTTP_AUTHORIZATION", "") or ""
+            token = supplied[len("Bearer "):].strip() if supplied.startswith("Bearer ") else ""
+            if not token:
+                return json_response(start_response, "401 Unauthorized",
+                                     {"error": "Admin authorization required"})
+            with connect() as con:
+                _ensure_merchant_shops(con)
+                owned = _owned_shop_ids(con, auth[2])
+                if shop_id not in owned:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Shop is not linked to this account"})
+                shop = con.execute("SELECT name, status, verified FROM shops WHERE id = ?",
+                                   (shop_id,)).fetchone()
+                if not shop or shop["status"] != "active" or shop["verified"] != 1:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Shop is not available"})
+                cur = con.execute("UPDATE admin_sessions SET selected_shop_id = ? WHERE token_hash = ?",
+                                  (shop_id, _session_token_hash(token)))
+                if cur.rowcount != 1:
+                    return json_response(start_response, "500 Internal Server Error",
+                                         {"error": "Could not save the selected shop"})
+                _audit(con, auth[1], "merchant.shop.switch", "shop", shop_id,
+                       {"shop_id": shop_id, "shop_name": shop["name"]})
+            return json_response(start_response, "200 OK",
+                                 {"shop_id": shop_id, "shop_name": shop["name"]})
+        if method == "PUT" and path == "/api/merchant/shop":
+            # Merchant edits ONLY their own shop's profile: phone,
+            # address, GPS pin, Maps link, open/close, guide video
+            # (video_url, v19.72) and profile logo (logo_url, v19.75
+            # — same HTTPS validation as the owner path). Name is locked
+            # to the owner since v19.71. Status, category, verified,
+            # photos, and anything money/bank related are NOT editable
+            # here (audit 2026-11-24 decisions 1-3).
+            auth, error = _auth_response(environ, start_response, "merchant")
+            if error is not None:
+                return error
+            data = read_json(environ)
+            if not isinstance(data, dict) or not data:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "No changes provided"})
+            allowed = {"address", "phone", "latitude", "longitude",
+                       "is_open", "maps_url", "video_url", "logo_url"}
+            unknown = sorted(set(data) - allowed)
+            if unknown:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Unknown shop key: " + ", ".join(unknown)})
+            with connect() as con:
+                shop_id = _caller_shop_id(con, auth)
+                if shop_id is None:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                shop = con.execute("SELECT * FROM shops WHERE id = ?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                types = _read_settings(con)["shop_types"]
+                cleaned, err = _validate_shop_body(data, types, is_new=False)
+                if err:
+                    return json_response(start_response, "400 Bad Request", {"error": err})
+                if not cleaned:
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "Nothing to update"})
+                before = dict(shop)
+                sets = ", ".join(f"{k}=?" for k in cleaned)
+                con.execute(f"UPDATE shops SET {sets} WHERE id=?",
+                            (*cleaned.values(), shop_id))
+                _audit(con, auth[1], "merchant.shop.update", "shop", shop_id,
+                       {"before": {k: before.get(k) for k in cleaned}, "after": cleaned})
+                updated = con.execute("SELECT id,name,status,verified,is_open,phone,address,latitude,longitude,maps_url,video_url,logo_url FROM shops WHERE id = ?", (shop_id,)).fetchone()
+            return json_response(start_response, "200 OK", dict(updated))
+        if method == "POST" and path == "/api/merchant/shop-video":
+            # Merchant uploads their OWN shop's guide video (v19.72):
+            # same validation and storage as the owner upload
+            # (POST /api/admin/media, kind=video) — magic bytes,
+            # 100 MB cap, server-generated name under media/video/ —
+            # but the shop is forced from the caller's own link, never
+            # from request data, and the saved video_url is written
+            # to that shop at once. No bot change: the returned HTTPS
+            # URL plays inline in the Mini App (Photos tab, v20.06).
+            auth, error = _auth_response(environ, start_response, "merchant")
+            if error is not None:
+                return error
+            try:
+                fields, files = _parse_multipart(
+                    environ, _MEDIA_VIDEO_MAX_BYTES + _MEDIA_SLACK)
+            except _MediaTooLarge:
+                return json_response(start_response, "413 Payload Too Large",
+                                     {"error": "File is too large"})
+            except ValueError as exc:
+                return json_response(start_response, "400 Bad Request", {"error": str(exc)})
+            part = files.get("file")
+            if part is None or not part[2]:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "No video file was provided"})
+            _filename, _claimed_type, data = part
+            detected = _detect_media(data)
+            if detected is None or detected[0] != "video":
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Only MP4, WebM or MOV videos are accepted"})
+            _mtype, ext, content_type = detected
+            if len(data) > _MEDIA_VIDEO_MAX_BYTES:
+                return json_response(start_response, "413 Payload Too Large",
+                                     {"error": "File is too large (max 100 MB)"})
+            with connect() as con:
+                shop_id = _caller_shop_id(con, auth)
+                if shop_id is None:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                shop = con.execute("SELECT id,video_url FROM shops WHERE id = ?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                name = secrets.token_hex(16) + "." + ext
+                dest_dir = _media_dir() / "video"
+                try:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    (dest_dir / name).write_bytes(data)
+                except OSError:
+                    return json_response(start_response, "500 Internal Server Error",
+                                         {"error": "Could not save the uploaded file"})
+                url = _public_base_url() + "/media/video/%s" % name
+                before = shop["video_url"]
+                con.execute("UPDATE shops SET video_url=? WHERE id=?", (url, shop_id))
+                _audit(con, auth[1], "merchant.shop_video.upload", "shop", shop_id,
+                       {"before": {"video_url": before}, "after": {"video_url": url}})
+            return json_response(start_response, "201 Created",
+                                 {"url": url, "kind": "video", "filename": name,
+                                  "size": len(data), "content_type": content_type,
+                                  "shop_id": shop_id})
+        if method == "POST" and path == "/api/merchant/shop-logo":
+            # Merchant uploads their OWN shop's profile logo (v19.75):
+            # same validation and storage as the owner shop-photo
+            # upload (POST /api/admin/media, kind=shop) — magic bytes,
+            # 10 MB cap, server-generated name under media/shop/ —
+            # but the shop is forced from the caller's own link, never
+            # from request data, and the saved logo_url is written
+            # to that shop at once. The Mini App shows it as a round
+            # badge on the shop card and beside the shop name (v20.07).
+            auth, error = _auth_response(environ, start_response, "merchant")
+            if error is not None:
+                return error
+            try:
+                fields, files = _parse_multipart(
+                    environ, _MEDIA_IMAGE_MAX_BYTES + _MEDIA_SLACK)
+            except _MediaTooLarge:
+                return json_response(start_response, "413 Payload Too Large",
+                                     {"error": "File is too large"})
+            except ValueError as exc:
+                return json_response(start_response, "400 Bad Request", {"error": str(exc)})
+            part = files.get("file")
+            if part is None or not part[2]:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "No image file was provided"})
+            _filename, _claimed_type, data = part
+            detected = _detect_media(data)
+            if detected is None or detected[0] != "image":
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "Only JPG, PNG or WebP images are accepted"})
+            _mtype, ext, content_type = detected
+            if len(data) > _MEDIA_IMAGE_MAX_BYTES:
+                return json_response(start_response, "413 Payload Too Large",
+                                     {"error": "File is too large (max 10 MB)"})
+            with connect() as con:
+                shop_id = _caller_shop_id(con, auth)
+                if shop_id is None:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                shop = con.execute("SELECT id,logo_url FROM shops WHERE id = ?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                name = secrets.token_hex(16) + "." + ext
+                dest_dir = _media_dir() / "shop"
+                try:
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    (dest_dir / name).write_bytes(data)
+                except OSError:
+                    return json_response(start_response, "500 Internal Server Error",
+                                         {"error": "Could not save the uploaded file"})
+                url = _public_base_url() + "/media/shop/%s" % name
+                before = shop["logo_url"]
+                con.execute("UPDATE shops SET logo_url=? WHERE id=?", (url, shop_id))
+                _audit(con, auth[1], "merchant.shop_logo.upload", "shop", shop_id,
+                       {"before": {"logo_url": before}, "after": {"logo_url": url}})
+            return json_response(start_response, "201 Created",
+                                 {"url": url, "kind": "shop", "filename": name,
+                                  "size": len(data), "content_type": content_type,
+                                  "shop_id": shop_id})
+        if method == "PUT" and path == "/api/merchant/hours":
+            # Merchant edits their own shop_hours row: same validation
+            # and upsert as the owner PUT /api/admin/shops/{id}/hours.
+            auth, error = _auth_response(environ, start_response, "merchant")
+            if error is not None:
+                return error
+            data = read_json(environ)
+            cleaned, err = _validate_shop_hours(data)
+            if err:
+                return json_response(start_response, "400 Bad Request", {"error": err})
+            with connect() as con:
+                shop_id = _caller_shop_id(con, auth)
+                if shop_id is None:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                shop = con.execute("SELECT id FROM shops WHERE id = ?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                before_row = con.execute("SELECT open_time,close_time,open_days,closed_dates"
+                                         " FROM shop_hours WHERE shop_id = ?", (shop_id,)).fetchone()
+                before = dict(before_row) if before_row else None
+                con.execute("INSERT INTO shop_hours(shop_id,open_time,close_time,open_days,"
+                            "closed_dates,updated_at,updated_by) VALUES(?,?,?,?,?,?,?)"
+                            " ON CONFLICT(shop_id) DO UPDATE SET"
+                            " open_time=excluded.open_time, close_time=excluded.close_time,"
+                            " open_days=excluded.open_days, closed_dates=excluded.closed_dates,"
+                            " updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+                            (shop_id, cleaned["open_time"], cleaned["close_time"],
+                             json.dumps(cleaned["open_days"]), json.dumps(cleaned["closed_dates"]),
+                             utc_now(), auth[1]))
+                _audit(con, auth[1], "merchant.shop.hours.update", "shop", shop_id,
+                       {"before": before, "after": cleaned})
+            return json_response(start_response, "200 OK",
+                                 {"shop_id": shop_id, "custom": True, **cleaned})
+        if method == "GET" and path == "/api/merchant/item-sales":
+            # Per-item sales for the merchant's own shop (v19.69): same
+            # date-range default as the summary (today, Asia/Yangon).
+            # Cancelled/test orders excluded, delivery fee excluded.
+            auth, error = _auth_response(environ, start_response, "merchant")
+            if error is not None:
+                return error
+            query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=False)
+            date_from, date_to, date_err = _parse_date_range(query)
+            if date_err:
+                return json_response(start_response, "400 Bad Request", {"error": date_err})
+            today0 = datetime.now(ZoneInfo("Asia/Yangon")).date().isoformat()
+            date_from = date_from or today0
+            date_to = date_to or today0
+            with connect() as con:
+                shop_id = _caller_shop_id(con, auth)
+                if shop_id is None:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                shop = con.execute("SELECT id, name FROM shops WHERE id = ?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
+                result = _merchant_item_sales(
+                    con, shop_id, shop["name"], date_from, date_to, "is_test" in cols)
+            return json_response(start_response, "200 OK", {
+                "items": result["items"], "totals": result["totals"],
+                "amounts_indicative": result["amounts_indicative"],
+                "currency": result["currency"],
+                "date_from": date_from, "date_to": date_to})
+        if method == "GET" and path == "/api/merchant/menu":
+            # Read-only: the merchant's OWN shop's home_dishes rows for
+            # display only (audit 2026-11-24 decision 2 — view-only).
+            # No write endpoint exists for this. Option groups come
+            # from the row's own `options` column when present.
+            auth, error = _auth_response(environ, start_response, "merchant")
+            if error is not None:
+                return error
+            with connect() as con:
+                shop_id = _caller_shop_id(con, auth)
+                if shop_id is None:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                shop = con.execute("SELECT id FROM shops WHERE id = ?", (shop_id,)).fetchone()
+                if not shop:
+                    return json_response(start_response, "403 Forbidden",
+                                         {"error": "Merchant account is not linked to a shop"})
+                _add_missing_home_dish_columns(con)
+                tables = {r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+                dishes = []
+                if "home_dishes" in tables:
+                    cols = {r[1] for r in con.execute("PRAGMA table_info(home_dishes)")}
+                    # Without the shop link the rows cannot be scoped
+                    # safely: fail closed with an empty menu.
+                    if "shop_id" in cols:
+                        rows = con.execute(
+                            "SELECT id,name,price,image_url,is_available,options"
+                            " FROM home_dishes WHERE shop_id=?"
+                            " ORDER BY sort_order,id", (shop_id,)).fetchall()
+                        dishes = [{
+                            "id": r["id"], "name": r["name"], "price": r["price"],
+                            "image": r["image_url"],
+                            "is_available": bool(r["is_available"]),
+                            "groups": _parse_dish_options(r["options"]) or [],
+                        } for r in rows]
+            return json_response(start_response, "200 OK",
+                                 {"dishes": dishes, "shop_id": shop_id})
         if method == "GET" and path == "/api/merchant/payouts":
             auth, error = _auth_response(environ, start_response, "merchant")
             if error is not None:
@@ -5109,6 +6787,8 @@ def application(environ, start_response):
                 if shop_id is None:
                     return json_response(start_response, "403 Forbidden",
                                          {"error": "Merchant account is not linked to a shop"})
+                shop_row = con.execute("SELECT name FROM shops WHERE id=?", (shop_id,)).fetchone()
+                shop_name = shop_row["name"] if shop_row else ""
                 settled_rows = con.execute(
                     "SELECT id,order_id,amount,currency,status,note,created_at FROM financial_ledger"
                     " WHERE shop_id=? AND entry_type='merchant_settlement'"
@@ -5123,9 +6803,9 @@ def application(environ, start_response):
                 pending = con.execute(
                     "SELECT o.id,o.order_no,o.created_at,o.customer_name,"
                     " (SELECT COALESCE(SUM(oi.line_total),NULL) FROM order_items oi WHERE oi.order_id=o.id) AS items_total"
-                    " FROM orders o WHERE o.shop_id=? AND COALESCE(o.order_status,'pending')='delivered'" + test_clause +
+                    " FROM orders o WHERE (o.shop_id=? OR (o.shop_id IS NULL AND o.shop=?)) AND COALESCE(o.order_status,'pending')='delivered'" + test_clause +
                     " AND NOT EXISTS (SELECT 1 FROM financial_ledger f WHERE f.order_id=o.id AND f.entry_type='merchant_settlement')"
-                    " ORDER BY o.created_at DESC,o.id DESC LIMIT 50", (shop_id,)).fetchall()
+                    " ORDER BY o.created_at DESC,o.id DESC LIMIT 50", (shop_id, shop_name)).fetchall()
                 # Currency hint: the currency of the shop's latest
                 # ledger row (D3: Tachileik THB, other cities MMK).
                 hint = con.execute("SELECT currency FROM financial_ledger WHERE shop_id=? ORDER BY created_at DESC,id DESC LIMIT 1", (shop_id,)).fetchone()
@@ -5151,7 +6831,9 @@ def application(environ, start_response):
                 if shop_id is None:
                     return json_response(start_response, "403 Forbidden",
                                          {"error": "Merchant account is not linked to a shop"})
-                clauses = ["shop_id=?"]; params = [shop_id]
+                shop_row = con.execute("SELECT name FROM shops WHERE id=?", (shop_id,)).fetchone()
+                shop_name = shop_row["name"] if shop_row else ""
+                clauses = ["(shop_id=? OR (shop_id IS NULL AND shop=?))"]; params = [shop_id, shop_name]
                 cols = {r[1] for r in con.execute("PRAGMA table_info(orders)")}
                 if "is_test" in cols:
                     clauses.append("COALESCE(is_test,0)=0")
@@ -5260,11 +6942,16 @@ def application(environ, start_response):
                                   "blocked_order_nos": blocked_nos})
         order_status_match = re.fullmatch(r"/api/admin/orders/(\d+)/status", path)
         if method == "POST" and order_status_match:
-            # Order lifecycle change (owner + operations). Only the
-            # transitions in ORDER_NEXT are allowed; delivered and
-            # cancelled are terminal. Every change writes an
-            # order_status_events row and an audit row.
-            auth, error = _auth_response(environ, start_response, "owner", "operations")
+            # Order lifecycle change (owner + operations; v19.74: a
+            # merchant may also confirm (waiting -> confirmed) for
+            # his own shop only — see the merchant branch below;
+            # v19.76: the merchant may also drive confirmed ->
+            # preparing -> delivering (Ready flow: the rider is
+            # called only on Ready, by the bot's notify job).
+            # Only the transitions in ORDER_NEXT are allowed;
+            # delivered and cancelled are terminal. Every change
+            # writes an order_status_events row and an audit row.
+            auth, error = _auth_response(environ, start_response, "owner", "operations", "merchant")
             if error is not None:
                 return error
             order_id = int(order_status_match.group(1))
@@ -5278,10 +6965,36 @@ def application(environ, start_response):
                 return json_response(start_response, "400 Bad Request",
                                      {"error": "note must be a string up to 500 characters"})
             with connect() as con:
-                row = con.execute("SELECT id,order_no,order_status FROM orders WHERE id=?", (order_id,)).fetchone()
+                row = con.execute("SELECT id,order_no,order_status,shop,shop_id FROM orders WHERE id=?", (order_id,)).fetchone()
                 if not row:
                     return json_response(start_response, "404 Not Found", {"error": "Order not found"})
                 current = row["order_status"] if row["order_status"] is not None else "pending"
+                if auth[0] == "merchant":
+                    # Merchant accept (v19.74): waiting -> confirmed
+                    # only, and only for the merchant's own shop —
+                    # the same visibility predicate as the v19.73
+                    # read fallback (linked shop_id, or NULL
+                    # shop_id with the exact shop name). The shop
+                    # comes from the session, never from the request.
+                    # v19.76 (Ready): confirmed -> preparing and
+                    # preparing -> delivering are allowed too, under
+                    # the identical predicate — nothing else.
+                    merchant_shop = _caller_shop_id(con, auth)
+                    if merchant_shop is None:
+                        return json_response(start_response, "403 Forbidden",
+                                             {"error": "Merchant account is not linked to a shop"})
+                    _srow = con.execute("SELECT name FROM shops WHERE id=?", (merchant_shop,)).fetchone()
+                    _shop_name = _srow["name"] if _srow else None
+                    _visible = (row["shop_id"] == merchant_shop) or (
+                        row["shop_id"] is None and _shop_name is not None and row["shop"] == _shop_name)
+                    if not _visible:
+                        return json_response(start_response, "403 Forbidden",
+                                             {"error": "Order does not belong to your shop"})
+                    if (current, new_status) not in (("waiting", "confirmed"),
+                                                     ("confirmed", "preparing"),
+                                                     ("preparing", "delivering")):
+                        return json_response(start_response, "400 Bad Request",
+                                             {"error": f"Cannot move order from {current} to {new_status}"})
                 if new_status == current:
                     return json_response(start_response, "200 OK", {"id": row["id"], "order_no": row["order_no"], "order_status": current, "changed": False})
                 if current in ORDER_TERMINAL or new_status not in ORDER_NEXT.get(current, ()):
@@ -5294,6 +7007,118 @@ def application(environ, start_response):
                 _audit(con, auth[1], "order.status", "order", order_id,
                        {"from": current, "to": new_status, "order_no": row["order_no"]})
             return json_response(start_response, "200 OK", {"id": order_id, "order_no": row["order_no"], "order_status": new_status, "changed": True})
+        order_fee_match = re.fullmatch(r"/api/admin/orders/(\d+)/fee", path)
+        if method == "POST" and order_fee_match:
+            # Fee-confirm (2026-11-20, v19.54, Min's decision): Min
+            # types the EXACT delivery fee per order in the Dashboard
+            # (30 baht is only the minimum, never the fee itself).
+            # The bot then asks the customer to accept it; only after
+            # the customer accepts does the order go to the shop.
+            # Setting the fee is allowed while the order is pending
+            # or waiting (a held order still needs its exact fee)
+            # and the customer has not decided yet. No
+            # order_status_events row — the fee message IS the
+            # notification, not a status change. Audit-logged.
+            auth, error = _auth_response(environ, start_response, "owner", "operations")
+            if error is not None:
+                return error
+            order_id = int(order_fee_match.group(1))
+            data = read_json(environ)
+            fee = data.get("delivery_fee")
+            fee_note = data.get("fee_note")
+            if isinstance(fee, bool) or not isinstance(fee, (int, float)):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "delivery_fee must be a number"})
+            fee = float(fee)
+            if fee != fee or fee in (float("inf"), float("-inf")) or fee < 0 or fee > 100000:
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "delivery_fee must be between 0 and 100000"})
+            if fee_note is not None and (not isinstance(fee_note, str) or len(fee_note) > 200):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "fee_note must be a string up to 200 characters"})
+            with connect() as con:
+                _add_missing_order_columns(con)
+                row = con.execute("SELECT id,order_no,order_status,fee_status,delivery_fee,fee_note,fee_msg_sent FROM orders WHERE id=?", (order_id,)).fetchone()
+                if not row:
+                    return json_response(start_response, "404 Not Found", {"error": "Order not found"})
+                current = row["order_status"] if row["order_status"] is not None else "pending"
+                if current not in ("pending", "waiting"):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": f"Cannot set the fee on an order that is {current}"})
+                if row["fee_status"] in ("accepted", "declined"):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "The customer has already decided on the fee"})
+                # v19.56 (Min 2026-11-21): re-confirming the SAME fee
+                # must not re-send the fee message (the customer got it
+                # 3x when Min tapped confirm 3 times). Only reset
+                # fee_msg_sent when the fee or the note actually changed.
+                _cur_fee = row["delivery_fee"]
+                _cur_note = row["fee_note"]
+                _cur_sent = row["fee_msg_sent"] or 0
+                _changed = (fee != _cur_fee) or ((fee_note or None) != _cur_note)
+                _new_sent = 0 if _changed else _cur_sent
+                con.execute("UPDATE orders SET delivery_fee=?, fee_status='pending', fee_msg_sent=?, fee_note=? WHERE id=?",
+                            (fee, _new_sent, (fee_note or None), order_id))
+                _audit(con, auth[1], "order.fee", "order", order_id,
+                       {"fee": fee, "fee_note": fee_note or None, "order_no": row["order_no"]})
+            return json_response(start_response, "200 OK", {"id": order_id, "order_no": row["order_no"], "delivery_fee": fee, "fee_status": "pending", "fee_resent": _changed})
+        order_fee_decision_match = re.fullmatch(r"/api/admin/orders/(\d+)/fee-decision", path)
+        if method == "POST" and order_fee_decision_match:
+            # Fee decision by Min (2026-11-21, v19.57): when the
+            # customer never taps the fee ✅/❌, Min can decide for
+            # them in the Dashboard instead of the order sitting
+            # fee-pending forever. Accept -> the bot's fee-accept job
+            # sends the order to the shop. Decline -> the order is
+            # cancelled (the shop never hears) AND an
+            # order_status_events row is written, so the bot's
+            # status-notify job tells the customer (and Min).
+            # Audit-logged.
+            auth, error = _auth_response(environ, start_response, "owner", "operations")
+            if error is not None:
+                return error
+            order_id = int(order_fee_decision_match.group(1))
+            data = read_json(environ)
+            decision = data.get("decision")
+            if decision not in ("accepted", "declined"):
+                return json_response(start_response, "400 Bad Request",
+                                     {"error": "decision must be accepted or declined"})
+            with connect() as con:
+                _add_missing_order_columns(con)
+                row = con.execute("SELECT id,order_no,order_status,fee_status FROM orders WHERE id=?", (order_id,)).fetchone()
+                if not row:
+                    return json_response(start_response, "404 Not Found", {"error": "Order not found"})
+                current = row["order_status"] if row["order_status"] is not None else "pending"
+                if current not in ("pending", "waiting"):
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": f"Cannot decide the fee on an order that is {current}"})
+                if row["fee_status"] != "pending":
+                    return json_response(start_response, "400 Bad Request",
+                                         {"error": "The fee has not been set or has already been decided"})
+                if decision == "accepted":
+                    con.execute("UPDATE orders SET fee_status='accepted' WHERE id=?", (order_id,))
+                else:
+                    con.execute("UPDATE orders SET fee_status='declined', order_status='cancelled' WHERE id=?", (order_id,))
+                    con.execute("INSERT INTO order_status_events(order_id,status,note,actor_type,created_at) VALUES(?,?,?,?,?)",
+                                (order_id, "cancelled", None, "admin", utc_now()))
+                _audit(con, auth[1], "order.fee_decision_admin", "order", order_id,
+                       {"decision": decision, "order_no": row["order_no"]})
+            return json_response(start_response, "200 OK", {"id": order_id, "order_no": row["order_no"], "fee_status": decision})
+        if method == "GET" and path == "/api/admin/errors":
+            # Errors view (v19.55, Min 2026-11-20): how Min knows when
+            # something failed — the latest 100 error_log rows (order
+            # intake failures, database errors). The bot also alerts
+            # him on the system-error types. Owner-only (audit
+            # 2026-11-24 gap B): merchants must not read the log.
+            auth, error = _auth_response(environ, start_response, "owner")
+            if error is not None:
+                return error
+            with connect() as con:
+                con.execute("CREATE TABLE IF NOT EXISTS error_log (" 
+                            "id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, " 
+                            "message TEXT NOT NULL, order_no TEXT, " 
+                            "alerted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)")
+                rows = con.execute("SELECT id,type,message,order_no,created_at FROM error_log ORDER BY id DESC LIMIT 100").fetchall()
+            return json_response(start_response, "200 OK", {"errors": [dict(r) for r in rows]})
         if method == "GET" and path == "/api/admin/reports/orders.csv":
             auth, error = _auth_response(environ, start_response, "owner", "finance")
             if error is not None:
@@ -5459,6 +7284,10 @@ def application(environ, start_response):
         return json_response(start_response, "503 Service Unavailable", {
             "error": "Safe Deli database is not configured or is unavailable"})
     except sqlite3.Error:
+        try:
+            _log_error("api_500", "database error on " + path[:200])
+        except Exception:
+            pass
         return json_response(start_response, "500 Internal Server Error", {"error": "Database operation failed"})
 
 
